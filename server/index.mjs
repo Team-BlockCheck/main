@@ -1,0 +1,137 @@
+import http from 'node:http';
+import path from 'node:path';
+import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { root, dataRoot, nodes, snapshot, guard, rpc, connect, sync, mine, address } from './bitcoin.mjs';
+import { scenarios, runScenario, bootstrap } from './experiments.mjs';
+
+const local = process.env.LAB_TEST_DATA ? path.join(dataRoot, 'api') : path.join(root, '.local');
+await mkdir(local, { recursive: true });
+const keyFile = path.join(local, 'access.json');
+let keys;
+try { keys = JSON.parse(await readFile(keyFile, 'utf8')); }
+catch (e) {
+  if (e.code !== 'ENOENT') throw e;
+  keys = Object.fromEntries(['admin', ...nodes].map(role => [role, randomBytes(32).toString('hex')]));
+  await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+}
+let history = [];
+try { history = JSON.parse(await readFile(path.join(local, 'history.json'), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+let busy = null;
+let currentEvents = [];
+const limit = 16384;
+
+function roleFor(req) {
+  const token = (req.headers.authorization || '').replace(/^Bearer /, '');
+  for (const [role, key] of Object.entries(keys)) {
+    const a = Buffer.from(token), b = Buffer.from(key);
+    if (a.length === b.length && timingSafeEqual(a, b)) return role;
+  }
+  return null;
+}
+function assert(ok, message, status = 400) { if (!ok) throw Object.assign(new Error(message), { status }); }
+async function body(req) {
+  let data = '';
+  for await (const chunk of req) {
+    data += chunk;
+    assert(Buffer.byteLength(data) <= limit, '요청 크기 초과', 413);
+  }
+  try { return JSON.parse(data || '{}'); } catch { throw Object.assign(new Error('잘못된 JSON'), { status: 400 }); }
+}
+async function launch(kind, role, task) {
+  assert(!busy, '다른 작업이 실행 중입니다.', 409);
+  const record = { id: randomBytes(8).toString('hex'), kind, role, startedAt: new Date().toISOString(), status: 'running', events: [] };
+  busy = record; currentEvents = record.events;
+  const log = (step, data) => currentEvents.push({ at: new Date().toISOString(), step, data });
+  // Respond immediately; progress and final evidence are available through /api/state.
+  setImmediate(async () => {
+    try { record.evidence = await task(log); record.status = 'passed'; }
+    catch (e) { record.status = 'failed'; record.error = e.message; }
+    finally {
+      record.endedAt = new Date().toISOString();
+      history.unshift(record); history = history.slice(0, 50);
+      try { await writeFile(path.join(local, 'history.json'), JSON.stringify(history, null, 2)); }
+      catch { record.persistenceError = '결과 파일 저장 실패. 화면의 JSON을 별도로 저장하세요.'; }
+      busy = null;
+    }
+  });
+  return { id: record.id };
+}
+function send(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  res.end(JSON.stringify(data));
+}
+const origins = new Set((process.env.LAB_ORIGINS || '').split(',').filter(Boolean));
+const server = http.createServer(async (req, res) => {
+  try {
+    const origin = req.headers.origin;
+    // Same-origin web works without CORS. Explicit allowlist supports Metro / native web preview.
+    const ownOrigin = origin && origin === `http://${req.headers.host}`;
+    if (origin && !ownOrigin) {
+      assert(origins.has(origin), '허용되지 않은 Origin', 403);
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS'); res.writeHead(204); res.end(); return;
+    }
+    const url = new URL(req.url, 'http://localhost');
+    if (!url.pathname.startsWith('/api/')) {
+      assert(req.method === 'GET', 'Method not allowed', 405);
+      const dist = path.join(root, 'app', 'dist');
+      let file = path.resolve(dist, `.${decodeURIComponent(url.pathname)}`);
+      assert(file.startsWith(dist + path.sep) || file === dist, '잘못된 경로', 403);
+      try { if (!(await stat(file)).isFile()) file = path.join(dist, 'index.html'); }
+      catch { file = path.join(dist, 'index.html'); }
+      let content;
+      try { content = await readFile(file); } catch { send(res, 503, { error: '웹 빌드가 없습니다. npm run build를 실행하세요.' }); return; }
+      const types = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.ico': 'image/x-icon', '.ttf': 'font/ttf' };
+      res.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      res.end(content); return;
+    }
+    const role = roleFor(req);
+    assert(role, '접속 키가 필요합니다.', 401);
+    if (req.method === 'GET' && url.pathname === '/api/state') {
+      const status = await snapshot();
+      const visibleNodes = role === 'admin' ? status : status.filter(n => n.id === role).map(({ id, online, active, balance, error }) => ({ id, online, active, balance, error }));
+      send(res, 200, { role, nodes: visibleNodes, scenarios,
+        busy: busy && (role === 'admin' || busy.role === role) ? busy : busy ? { status: 'running', kind: '다른 사용자의 작업', events: [] } : null,
+        history: role === 'admin' ? history : history.filter(r => r.role === role) }); return;
+    }
+    assert(req.method === 'POST' && url.pathname === '/api/actions', '찾을 수 없는 API', 404);
+    const input = await body(req);
+    assert(input.confirm === 'REGTEST', '실행 확인이 필요합니다.');
+    const adminActions = ['bootstrap', 'experiment', 'recover', 'mine'];
+    if (adminActions.includes(input.action)) assert(role === 'admin', '관리자 권한이 필요합니다.', 403);
+    assert([...adminActions, 'send'].includes(input.action), '허용되지 않은 동작');
+    if (input.action === 'experiment') assert(scenarios.some(s => s.id === input.scenario), '알 수 없는 시나리오');
+    if (['mine', 'send'].includes(input.action)) assert(nodes.includes(input.node), '알 수 없는 노드');
+    if (input.action === 'mine') assert(Number.isInteger(input.count) && input.count >= 1 && input.count <= 10, '블록 수는 1~10');
+    if (input.action === 'send') {
+      assert(role === 'admin' || role === input.node, '다른 노드의 지갑을 사용할 수 없습니다.', 403);
+      assert(nodes.includes(input.to) && input.to !== input.node, '다른 실습 노드를 선택하세요.');
+      assert(typeof input.amount === 'number' && Number.isFinite(input.amount) && input.amount >= 0.00001 && input.amount <= 10, '송금액은 0.00001~10 BTC');
+    }
+    const job = await launch(input.action === 'experiment' ? input.scenario : input.action, role, async log => {
+      await guard();
+      if (input.action === 'bootstrap') return bootstrap(log);
+      if (input.action === 'experiment') return runScenario(input.scenario, log);
+      if (input.action === 'recover') { await connect(); await sync(); return snapshot(); }
+      if (input.action === 'mine') { const hashes = await mine(input.node, input.count); log('blocks', hashes); return hashes; }
+      const dest = await address(input.to);
+      const txid = await rpc(input.node, 'sendtoaddress', [dest, input.amount, '', '', false, true, null, 'unset', false, 1], true);
+      log('transfer', { from: input.node, to: input.to, amount: input.amount, txid });
+      return { txid, from: input.node, to: input.to, amount: input.amount };
+    });
+    send(res, 202, job);
+  } catch (e) {
+    send(res, e.status || 500, { error: e.status ? e.message : '요청 처리 실패. PC의 노드 상태와 서버 로그를 확인하세요.' });
+  }
+});
+const host = process.env.LAB_HOST || '127.0.0.1';
+const port = Number(process.env.LAB_PORT || 8000);
+server.listen(port, host, () => {
+  console.log(`Regtest Lab: http://${host}:${port}`);
+  console.log('접속 키 파일: .local/access.json (admin 및 A/B/C). 다른 노드의 키는 공유하지 마세요.');
+});
