@@ -2,12 +2,16 @@ import http from 'node:http';
 import path from 'node:path';
 import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { root, dataRoot, nodes, snapshot, guard, rpc, connect, sync, mine, fundNode, address } from './bitcoin.mjs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { root, dataRoot, nodes, snapshot, guard, rpc, connect, sync, mine, fundNode, zeroNodeBalance, address } from './bitcoin.mjs';
 import { scenarios, runScenario, bootstrap } from './experiments.mjs';
 
 const local = process.env.LAB_TEST_DATA ? path.join(dataRoot, 'api') : path.join(root, '.local');
 await mkdir(local, { recursive: true });
 const keyFile = path.join(local, 'access.json');
+const historyFile = path.join(local, 'history.json');
+const execFileAsync = promisify(execFile);
 let keys;
 try { keys = JSON.parse(await readFile(keyFile, 'utf8')); }
 catch (e) {
@@ -16,7 +20,7 @@ catch (e) {
   await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
 }
 let history = [];
-try { history = JSON.parse(await readFile(path.join(local, 'history.json'), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+try { history = JSON.parse(await readFile(historyFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
 let busy = null;
 let currentEvents = [];
 const limit = 16384;
@@ -38,7 +42,15 @@ async function body(req) {
   }
   try { return JSON.parse(data || '{}'); } catch { throw Object.assign(new Error('잘못된 JSON'), { status: 400 }); }
 }
-async function launch(kind, role, task) {
+async function resetLab() {
+  const windowsRoot = process.env.SystemRoot || 'C:\\Windows';
+  const powerShell = path.join(windowsRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  await execFileAsync(powerShell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'lab.ps1'), 'Reset'], {
+    cwd: root, windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024
+  });
+  return { reset: true, nodes: await snapshot() };
+}
+async function launch(kind, role, task, { clearHistory = false } = {}) {
   assert(!busy, '다른 작업이 실행 중입니다.', 409);
   const record = { id: randomBytes(8).toString('hex'), kind, role, startedAt: new Date().toISOString(), status: 'running', events: [] };
   busy = record; currentEvents = record.events;
@@ -49,8 +61,9 @@ async function launch(kind, role, task) {
     catch (e) { record.status = 'failed'; record.error = e.message; }
     finally {
       record.endedAt = new Date().toISOString();
-      history.unshift(record); history = history.slice(0, 50);
-      try { await writeFile(path.join(local, 'history.json'), JSON.stringify(history, null, 2)); }
+      if (clearHistory && record.status === 'passed') history = [];
+      else { history.unshift(record); history = history.slice(0, 50); }
+      try { await writeFile(historyFile, JSON.stringify(history, null, 2)); }
       catch { record.persistenceError = '결과 파일 저장 실패. 화면의 JSON을 별도로 저장하세요.'; }
       busy = null;
     }
@@ -102,11 +115,11 @@ const server = http.createServer(async (req, res) => {
     assert(req.method === 'POST' && url.pathname === '/api/actions', '찾을 수 없는 API', 404);
     const input = await body(req);
     assert(input.confirm === 'REGTEST', '실행 확인이 필요합니다.');
-    const adminActions = ['bootstrap', 'experiment', 'recover', 'mine', 'fund'];
+    const adminActions = ['bootstrap', 'experiment', 'recover', 'mine', 'fund', 'zero', 'reset'];
     if (adminActions.includes(input.action)) assert(role === 'admin', '관리자 권한이 필요합니다.', 403);
     assert([...adminActions, 'send'].includes(input.action), '허용되지 않은 동작');
     if (input.action === 'experiment') assert(scenarios.some(s => s.id === input.scenario), '알 수 없는 시나리오');
-    if (['mine', 'send', 'fund'].includes(input.action)) assert(nodes.includes(input.node), '알 수 없는 노드');
+    if (['mine', 'send', 'fund', 'zero'].includes(input.action)) assert(nodes.includes(input.node), '알 수 없는 노드');
     if (input.action === 'mine') assert(Number.isInteger(input.count) && input.count >= 1 && input.count <= 10, '블록 수는 1~10');
     if (input.action === 'send') {
       assert(role === 'admin' || role === input.node, '다른 노드의 지갑을 사용할 수 없습니다.', 403);
@@ -114,17 +127,19 @@ const server = http.createServer(async (req, res) => {
       assert(typeof input.amount === 'number' && Number.isFinite(input.amount) && input.amount >= 0.00001 && input.amount <= 10, '송금액은 0.00001~10 BTC');
     }
     const job = await launch(input.action === 'experiment' ? input.scenario : input.action, role, async log => {
+      if (input.action === 'reset') return resetLab();
       await guard();
       if (input.action === 'bootstrap') return bootstrap(log);
       if (input.action === 'experiment') return runScenario(input.scenario, log);
       if (input.action === 'recover') { await connect(); await sync(); return snapshot(); }
       if (input.action === 'mine') { const hashes = await mine(input.node, input.count); log('blocks', hashes); return hashes; }
       if (input.action === 'fund') { await connect(); await sync(); const result = await fundNode(input.node, 10); log('funding', result); return result; }
+      if (input.action === 'zero') { await connect(); await sync(); const result = await zeroNodeBalance(input.node); log('balance-reset', result); return result; }
       const dest = await address(input.to);
       const txid = await rpc(input.node, 'sendtoaddress', [dest, input.amount, '', '', false, true, null, 'unset', false, 1], true);
       log('transfer', { from: input.node, to: input.to, amount: input.amount, txid });
       return { txid, from: input.node, to: input.to, amount: input.amount };
-    });
+    }, { clearHistory: input.action === 'reset' });
     send(res, 202, job);
   } catch (e) {
     send(res, e.status || 500, { error: e.status ? e.message : '요청 처리 실패. PC의 노드 상태와 서버 로그를 확인하세요.' });

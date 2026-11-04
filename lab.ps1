@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Setup', 'Start', 'Status', 'Stop')]
+    [ValidateSet('Setup', 'Start', 'Status', 'Stop', 'Reset')]
     [string]$Action = 'Status',
     [string]$BitcoinBin = 'C:\Program Files\Bitcoin\daemon'
 )
@@ -42,6 +42,79 @@ function Get-Chain($node) {
 
 if (!(Test-Path -LiteralPath $daemon) -or !(Test-Path -LiteralPath $cli)) {
     throw "Bitcoin Core binaries not found in $BitcoinBin"
+}
+
+if ($Action -eq 'Reset') {
+    $expectedRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'lab-data')).TrimEnd('\')
+    $resolvedRoot = [System.IO.Path]::GetFullPath($labRoot).TrimEnd('\')
+    if (![string]::Equals($resolvedRoot, $expectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to reset unexpected path: $resolvedRoot"
+    }
+
+    foreach ($node in $nodes) {
+        $configPath = Join-Path (Join-Path $labRoot $node.Name) 'bitcoin.conf'
+        if (!(Test-Path -LiteralPath $configPath)) { continue }
+        try {
+            $null = Get-Chain $node
+            $null = Invoke-NodeRpc $node @('stop')
+            Write-Host "Requested clean shutdown: Node $($node.Name)"
+        } catch { }
+    }
+
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        $running = 0
+        foreach ($node in $nodes) {
+            try { $null = Get-Chain $node; $running++ } catch { }
+        }
+        if ($running -eq 0) { break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    if ($running -ne 0) { throw 'Node shutdown timed out. Lab data was not deleted.' }
+
+    if (Test-Path -LiteralPath $resolvedRoot) {
+        Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
+    }
+
+    foreach ($node in $nodes) {
+        $dir = Join-Path $labRoot $node.Name
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $settings = @(
+            'regtest=1', 'server=1', 'prune=0', 'dbcache=64',
+            'maxmempool=32', 'maxconnections=16', 'rpcthreads=2', 'par=1', 'discover=0',
+            'dnsseed=0', 'fixedseeds=0', 'natpmp=0', 'listenonion=0',
+            'printtoconsole=0', 'logips=0',
+            '[regtest]', 'listen=1', 'connect=0',
+            "bind=127.0.0.1:$($node.P2p)", "port=$($node.P2p)",
+            'rpcbind=127.0.0.1', 'rpcallowip=127.0.0.1', "rpcport=$($node.Rpc)"
+        )
+        if ($node.Name -eq 'A') {
+            $settings += @('addnode=127.0.0.1:19544', 'addnode=127.0.0.1:19644')
+        }
+        $settings | Set-Content -LiteralPath (Join-Path $dir 'bitcoin.conf') -Encoding ASCII
+    }
+
+    foreach ($node in $nodes) {
+        $baseArgs = Get-NodeArgs $node
+        $quotedArgs = $baseArgs | ForEach-Object { '"' + $_ + '"' }
+        $process = Start-Process -FilePath $daemon -ArgumentList $quotedArgs -WindowStyle Hidden -PassThru
+        Write-Host "Started Node $($node.Name), PID $($process.Id)"
+    }
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        $ready = 0
+        foreach ($node in $nodes) {
+            try { $null = Get-Chain $node; $ready++ } catch { }
+        }
+        if ($ready -eq $nodes.Count) { break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    if ($ready -ne $nodes.Count) { throw 'Reset startup timed out. Inspect each node regtest/debug.log.' }
+    foreach ($peerPort in @(19544, 19644)) {
+        $null = Invoke-NodeRpc $nodes[0] @('addnode', "127.0.0.1:$peerPort", 'onetry')
+    }
+    Write-Host 'Reset complete. Blocks, wallets, balances, peer cache, and lab history can now be recreated.'
+    exit 0
 }
 
 if ($Action -eq 'Setup') {

@@ -1,4 +1,4 @@
-import { rpc, nodes, guard, connect, sync, mine, fundNode, ensureWallet, address, snapshot, waitFor, walletName } from './bitcoin.mjs';
+import { rpc, nodes, guard, connect, sync, mine, ensureWallet, address, snapshot, waitFor, walletName } from './bitcoin.mjs';
 import { solveHeader, blockHash, corruptSignature } from './encoding.mjs';
 
 export const scenarios = [
@@ -34,9 +34,7 @@ export async function bootstrap(log) {
   await guard();
   for (const n of nodes) await ensureWallet(n);
   await connect(); await sync();
-  const balance = await rpc('A', 'getbalance', [], true);
-  if (balance < 0.001) { const funding = await fundNode('A', 10); log('funding', funding); }
-  else log('funding', { preservedBalance: balance, mined: 0 });
+  log('wallets', { prepared: nodes.map(walletName) });
   return { wallets: nodes.map(walletName), nodes: await snapshot() };
 }
 

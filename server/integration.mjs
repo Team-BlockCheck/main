@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 process.env.LAB_TEST_DATA = `run-${Date.now()}`;
-const { dataRoot, nodes, ports, p2p, rpc, guard, waitFor, mine, sync, fundNode } = await import('./bitcoin.mjs');
+const { dataRoot, nodes, ports, p2p, rpc, guard, waitFor, mine, sync, fundNode, zeroNodeBalance } = await import('./bitcoin.mjs');
 const { scenarios, bootstrap, runScenario } = await import('./experiments.mjs');
 const children = [];
 const report = [];
@@ -29,8 +29,12 @@ try {
   assert.equal(await rpc('A', 'getbalance', [], true), aBeforeMining);
   await fundNode('B', 10);
   assert.equal(await rpc('B', 'getbalance', [], true), 10);
+  await zeroNodeBalance('B');
+  assert.equal(await rpc('B', 'getbalance', [], true), 0);
+  await fundNode('A', 10);
+  assert.equal(await rpc('A', 'getbalance', [], true), 10);
   report.push({ id: 'separate-miner-and-admin-funding', status: 'passed' });
-  console.log('PASS hidden miner leaves A balance unchanged and admin funding adds 10 BTC to B');
+  console.log('PASS hidden miner, admin funding, and selected-node balance reset');
   for (const scenario of scenarios) {
     const start = Date.now();
     const evidence = await runScenario(scenario.id, log);
@@ -56,6 +60,8 @@ try {
   assert.equal('peers' in scoped.nodes[0], false);
   assert.equal('mempool' in scoped.nodes[0], false);
   assert.equal((await request('A', { action: 'experiment', scenario: 'block' })).status, 403);
+  assert.equal((await request('A', { action: 'reset', resetConfirm: '초기화' })).status, 403);
+  assert.equal((await request('A', { action: 'zero', node: 'A' })).status, 403);
   assert.equal((await request('A', { action: 'send', node: 'B', to: 'C', amount: 1 })).status, 403);
   assert.equal((await request('admin', { action: 'mine', node: 'A', count: 999999 })).status, 400);
   assert.equal((await request('admin', { action: 'experiment', scenario: 'signature', confirm: '' })).status, 400);

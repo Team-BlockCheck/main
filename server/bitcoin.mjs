@@ -84,3 +84,19 @@ export async function fundNode(n, amount = 10) {
   await sync(block);
   return { node: n, amount, txid, block };
 }
+export async function zeroNodeBalance(n) {
+  await ensureWallet(n);
+  await ensureMinerWallet('A');
+  const confirmationBlock = (await mine('A', 1)).at(-1);
+  await sync(confirmationBlock);
+  const before = await rpc(n, 'getbalance', [], true);
+  if (before <= 0) return { node: n, before: 0, after: 0, txid: null, block: confirmationBlock };
+  const destination = await address('A', minerWalletName('A'));
+  const sweep = await rpc(n, 'sendall', [[destination], null, 'unset', 1], true);
+  if (!sweep.complete || !sweep.txid) throw new Error('잔액 회수 거래를 완성하지 못했습니다.');
+  const block = (await mine('A', 1)).at(-1);
+  await sync(block);
+  const after = await rpc(n, 'getbalance', [], true);
+  if (after !== 0) throw new Error(`잔액 초기화 후 ${after} BTC가 남았습니다.`);
+  return { node: n, before, after, txid: sweep.txid, block };
+}
