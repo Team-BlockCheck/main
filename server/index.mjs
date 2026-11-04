@@ -149,5 +149,5 @@ const host = process.env.LAB_HOST || '127.0.0.1';
 const port = Number(process.env.LAB_PORT || 8000);
 server.listen(port, host, () => {
   console.log(`Regtest Lab: http://${host}:${port}`);
-  console.log('접속 키 파일: .local/access.json (admin 및 A/B/C). 다른 노드의 키는 공유하지 마세요.');
+  console.log('접속 키 파일: .local/access.json');
 });
