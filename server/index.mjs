@@ -137,8 +137,23 @@ const server = http.createServer(async (req, res) => {
       if (input.action === 'zero') { await connect(); await sync(); const result = await zeroNodeBalance(input.node); log('balance-reset', result); return result; }
       const dest = await address(input.to);
       const txid = await rpc(input.node, 'sendtoaddress', [dest, input.amount, '', '', false, true, null, 'unset', false, 1], true);
-      log('transfer', { from: input.node, to: input.to, amount: input.amount, txid });
-      return { txid, from: input.node, to: input.to, amount: input.amount };
+      log('transfer', { from: input.node, to: input.to, address: dest, amount: input.amount, txid });
+      try {
+        // Mine on the sender, which already has the transaction in its mempool.
+        // Rewards go to the separate miner wallet, never the user's balance.
+        const block = (await mine(input.node, 1)).at(-1);
+        log('blocks', [block]);
+        await sync(block);
+        const sent = await rpc(input.node, 'gettransaction', [txid], true);
+        const received = await rpc(input.to, 'gettransaction', [txid], true);
+        assert(sent.confirmations >= 1 && received.confirmations >= 1, '수신 거래의 블록 확정을 확인하지 못했습니다.');
+        const receipt = { txid, from: input.node, to: input.to, address: dest, amount: input.amount,
+          fee: -sent.fee, block, confirmations: received.confirmations };
+        log('confirmed', receipt);
+        return receipt;
+      } catch (error) {
+        throw new Error(`거래는 전송됐지만 자동 확정을 완료하지 못했습니다. 중복 송금하지 말고 거래내역을 확인하세요. 거래 ID: ${txid}. ${error.message}`);
+      }
     }, { clearHistory: input.action === 'reset' });
     send(res, 202, job);
   } catch (e) {

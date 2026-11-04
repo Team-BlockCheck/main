@@ -62,6 +62,7 @@ try {
   assert.equal((await request('A', { action: 'experiment', scenario: 'block' })).status, 403);
   assert.equal((await request('A', { action: 'reset', resetConfirm: '초기화' })).status, 403);
   assert.equal((await request('A', { action: 'zero', node: 'A' })).status, 403);
+  assert.equal((await request('A', { action: 'mine', node: 'A', count: 1 })).status, 403);
   assert.equal((await request('A', { action: 'send', node: 'B', to: 'C', amount: 1 })).status, 403);
   assert.equal((await request('admin', { action: 'mine', node: 'A', count: 999999 })).status, 400);
   assert.equal((await request('admin', { action: 'experiment', scenario: 'signature', confirm: '' })).status, 400);
@@ -77,6 +78,54 @@ try {
   }, 'API job completion failed');
   const forbidden = await fetch(`${base}/api/state`, { headers: { Origin: 'https://untrusted.example', Authorization: `Bearer ${keys.admin}` } });
   assert.equal(forbidden.status, 403);
+  await fundNode('A', 10);
+  for (const [role, from, to, amount] of [['A', 'A', 'B', 0.5], ['B', 'B', 'C', 0.25], ['admin', 'C', 'B', 0.1]]) {
+    const before = Object.fromEntries(await Promise.all(nodes.map(async n => [n, await rpc(n, 'getbalance', [], true)])));
+    const height = await rpc(from, 'getblockcount');
+    const response = await request(role, { action: 'send', node: from, to, amount });
+    assert.equal(response.status, 202);
+    const { id: transferId } = await response.json();
+    let record;
+    await waitFor(async () => {
+      const state = await (await request(role)).json();
+      record = state.history.find(r => r.id === transferId);
+      return !!record;
+    }, 'Automatic transfer confirmation timed out');
+    assert.equal(record.status, 'passed', record.error);
+    const receipt = record.evidence;
+    const sent = await rpc(from, 'gettransaction', [receipt.txid], true);
+    const received = await rpc(to, 'gettransaction', [receipt.txid], true);
+    assert.equal(receipt.fee, -sent.fee);
+    assert(receipt.fee > 0);
+    assert.equal(receipt.confirmations, 1);
+    assert.equal(received.confirmations, 1);
+    assert.equal(received.blockhash, receipt.block);
+    assert(received.details.some(d => d.address === receipt.address && d.category === 'receive' && d.amount === amount));
+    assert.equal(await rpc(from, 'getblockcount'), height + 1);
+    for (const n of nodes) {
+      const expected = before[n] + (n === from ? -amount - receipt.fee : n === to ? amount : 0);
+      assert.equal(Math.round((await rpc(n, 'getbalance', [], true)) * 1e8), Math.round(expected * 1e8));
+    }
+    const receiverState = await (await request(to)).json();
+    assert.equal(receiverState.nodes[0].balance, await rpc(to, 'getbalance', [], true));
+    report.push({ id: `auto-confirm-${role}-${from}-to-${to}`, status: 'passed', evidence: receipt });
+    console.log(`PASS automatic confirmation and exact balance changes: ${role}, ${from} -> ${to}`);
+  }
+  const heightBeforeFailure = await rpc('B', 'getblockcount');
+  const insufficient = await request('B', { action: 'send', node: 'B', to: 'A', amount: 10 });
+  assert.equal(insufficient.status, 202);
+  const { id: failedId } = await insufficient.json();
+  await waitFor(async () => {
+    const state = await (await request('B')).json();
+    const record = state.history.find(r => r.id === failedId);
+    if (!record) return false;
+    assert.equal(record.status, 'failed');
+    assert.equal(record.events.some(e => e.step === 'blocks'), false);
+    return true;
+  }, 'Insufficient balance job timed out');
+  assert.equal(await rpc('B', 'getblockcount'), heightBeforeFailure);
+  report.push({ id: 'insufficient-balance-no-auto-block', status: 'passed' });
+  console.log('PASS rejected transfer does not generate a block');
   apiProcess.kill();
   report.push({ id: 'api-auth-lock-confirmation', status: 'passed' });
   console.log('PASS API authentication, node scope, role restrictions, input limits, confirmation, job lock, origin checks');
