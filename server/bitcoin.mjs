@@ -7,11 +7,13 @@ export const nodes = ['A', 'B', 'C'];
 export const dataRoot = process.env.LAB_TEST_DATA ? path.join(root, '.test-data', path.basename(process.env.LAB_TEST_DATA)) : path.join(root, 'lab-data');
 export const ports = process.env.LAB_TEST_DATA ? { A: 20443, B: 20543, C: 20643 } : { A: 19443, B: 19543, C: 19643 };
 export const p2p = process.env.LAB_TEST_DATA ? { A: 20444, B: 20544, C: 20644 } : { A: 19444, B: 19544, C: 19644 };
-export const walletName = n => `lab-${n}`;
+export const walletName = n => `lab-user-${n}`;
+export const minerWalletName = n => `lab-miner-${n}`;
 export async function rpc(n, method, params = [], wallet = false) {
   if (!nodes.includes(n)) throw new Error('Unknown node');
   const cookie = await readFile(path.join(dataRoot, n, 'regtest', '.cookie'), 'utf8');
-  const response = await fetch(`http://127.0.0.1:${ports[n]}/${wallet ? `wallet/${walletName(n)}` : ''}`, {
+  const selectedWallet = wallet === true ? walletName(n) : typeof wallet === 'string' ? wallet : null;
+  const response = await fetch(`http://127.0.0.1:${ports[n]}/${selectedWallet ? `wallet/${selectedWallet}` : ''}`, {
     method: 'POST', headers: { Authorization: `Basic ${Buffer.from(cookie.trim()).toString('base64')}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(15000)
   });
@@ -54,13 +56,31 @@ export async function sync(expected) {
     return hashes.every(h => h === (expected || hashes[0]));
   }, '체인 동기화 시간 초과');
 }
-export async function ensureWallet(n) {
-  if ((await rpc(n, 'listwallets')).includes(walletName(n))) return;
+async function ensureNamedWallet(n, name) {
+  if ((await rpc(n, 'listwallets')).includes(name)) return;
   const existing = await rpc(n, 'listwalletdir');
-  if (existing.wallets.some(w => w.name === walletName(n))) await rpc(n, 'loadwallet', [walletName(n)]);
-  else await rpc(n, 'createwallet', [walletName(n)]);
+  if (existing.wallets.some(w => w.name === name)) await rpc(n, 'loadwallet', [name]);
+  else await rpc(n, 'createwallet', [name]);
 }
-export const address = n => rpc(n, 'getnewaddress', ['', 'bech32'], true);
+export const ensureWallet = n => ensureNamedWallet(n, walletName(n));
+export const ensureMinerWallet = n => ensureNamedWallet(n, minerWalletName(n));
+export const address = (n, wallet = walletName(n)) => rpc(n, 'getnewaddress', ['', 'bech32'], wallet);
 export async function mine(n, count) {
-  return rpc(n, 'generatetoaddress', [count, await address(n)]);
+  await ensureMinerWallet(n);
+  return rpc(n, 'generatetoaddress', [count, await address(n, minerWalletName(n))]);
+}
+export async function fundNode(n, amount = 10) {
+  await ensureWallet(n);
+  await ensureMinerWallet('A');
+  let balance = await rpc('A', 'getbalance', [], minerWalletName('A'));
+  if (balance < amount + 0.001) {
+    const prepared = await mine('A', 101);
+    await sync(prepared.at(-1));
+    balance = await rpc('A', 'getbalance', [], minerWalletName('A'));
+  }
+  if (balance < amount + 0.001) throw new Error('채굴 전용 지갑의 잔액이 부족합니다.');
+  const txid = await rpc('A', 'sendtoaddress', [await address(n), amount, '', '', false, true, null, 'unset', false, 1], minerWalletName('A'));
+  const block = (await mine('A', 1)).at(-1);
+  await sync(block);
+  return { node: n, amount, txid, block };
 }

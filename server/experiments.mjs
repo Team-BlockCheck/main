@@ -1,4 +1,4 @@
-import { rpc, nodes, guard, connect, sync, mine, ensureWallet, address, snapshot, waitFor } from './bitcoin.mjs';
+import { rpc, nodes, guard, connect, sync, mine, fundNode, ensureWallet, address, snapshot, waitFor, walletName } from './bitcoin.mjs';
 import { solveHeader, blockHash, corruptSignature } from './encoding.mjs';
 
 export const scenarios = [
@@ -15,12 +15,14 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
 
 async function signedPair() {
   const utxos = await rpc('A', 'listunspent', [1], true);
-  const u = utxos.find(u => u.spendable && u.amount > 0.001);
+  const u = utxos.find(u => u.spendable && u.amount > 1.001);
   if (!u) throw new Error('A의 성숙 UTXO가 없습니다. 초기 자금 준비를 실행하세요.');
   const input = [{ txid: u.txid, vout: u.vout, sequence: 0xfffffffd }];
-  const amount = Number((u.amount - 0.0001).toFixed(8));
+  const amount = 1;
+  const change = Number((u.amount - amount - 0.0001).toFixed(8));
+  const changeAddress = await address('A');
   const sign = async dest => {
-    const raw = await rpc('A', 'createrawtransaction', [input, { [dest]: amount }]);
+    const raw = await rpc('A', 'createrawtransaction', [input, { [dest]: amount, [changeAddress]: change }]);
     const signed = await rpc('A', 'signrawtransactionwithwallet', [raw], true);
     check(signed.complete, '거래 서명 실패');
     return signed.hex;
@@ -33,9 +35,9 @@ export async function bootstrap(log) {
   for (const n of nodes) await ensureWallet(n);
   await connect(); await sync();
   const balance = await rpc('A', 'getbalance', [], true);
-  if (balance < 0.001) { const blocks = await mine('A', 101); await sync(blocks.at(-1)); log('funding', { blocks: blocks.length }); }
+  if (balance < 0.001) { const funding = await fundNode('A', 10); log('funding', funding); }
   else log('funding', { preservedBalance: balance, mined: 0 });
-  return { wallets: ['lab-A', 'lab-B', 'lab-C'], nodes: await snapshot() };
+  return { wallets: nodes.map(walletName), nodes: await snapshot() };
 }
 
 export async function runScenario(id, log) {

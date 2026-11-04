@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 process.env.LAB_TEST_DATA = `run-${Date.now()}`;
-const { dataRoot, nodes, ports, p2p, rpc, guard, waitFor } = await import('./bitcoin.mjs');
+const { dataRoot, nodes, ports, p2p, rpc, guard, waitFor, mine, sync, fundNode } = await import('./bitcoin.mjs');
 const { scenarios, bootstrap, runScenario } = await import('./experiments.mjs');
 const children = [];
 const report = [];
@@ -12,16 +12,25 @@ try {
   for (const n of nodes) {
     const dir = path.join(dataRoot, n); await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, 'bitcoin.conf'), [
-      'regtest=1', 'server=1', 'dbcache=32', 'maxmempool=16', 'discover=0', 'natpmp=0', 'listenonion=0', 'printtoconsole=0',
+      'regtest=1', 'server=1', 'dbcache=32', 'maxmempool=16', 'maxconnections=16', 'rpcthreads=2', 'par=1', 'discover=0', 'natpmp=0', 'listenonion=0', 'printtoconsole=0',
       '[regtest]', 'connect=0', 'dnsseed=0', `port=${p2p[n]}`, `bind=127.0.0.1:${p2p[n]}`, `rpcport=${ports[n]}`, 'rpcbind=127.0.0.1', 'rpcallowip=127.0.0.1'
     ].join('\n'));
     const child = spawn('C:\\Program Files\\Bitcoin\\daemon\\bitcoind.exe', [`-datadir=${dir}`, '-regtest'], { windowsHide: true, stdio: 'ignore' });
     child.on('error', error => console.error(error.message));
     children.push(child);
+    await waitFor(async () => { try { return (await rpc(n, 'getblockchaininfo')).chain === 'regtest'; } catch { return false; } }, `Node ${n} startup failed`, 45000);
   }
   await waitFor(async () => { try { await guard(); return true; } catch { return false; } }, 'Test startup failed', 45000);
   const log = () => {};
   await bootstrap(log);
+  const aBeforeMining = await rpc('A', 'getbalance', [], true);
+  const hiddenMinerTip = (await mine('A', 1)).at(-1);
+  await sync(hiddenMinerTip);
+  assert.equal(await rpc('A', 'getbalance', [], true), aBeforeMining);
+  await fundNode('B', 10);
+  assert.equal(await rpc('B', 'getbalance', [], true), 10);
+  report.push({ id: 'separate-miner-and-admin-funding', status: 'passed' });
+  console.log('PASS hidden miner leaves A balance unchanged and admin funding adds 10 BTC to B');
   for (const scenario of scenarios) {
     const start = Date.now();
     const evidence = await runScenario(scenario.id, log);

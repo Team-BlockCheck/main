@@ -2,7 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { root, dataRoot, nodes, snapshot, guard, rpc, connect, sync, mine, address } from './bitcoin.mjs';
+import { root, dataRoot, nodes, snapshot, guard, rpc, connect, sync, mine, fundNode, address } from './bitcoin.mjs';
 import { scenarios, runScenario, bootstrap } from './experiments.mjs';
 
 const local = process.env.LAB_TEST_DATA ? path.join(dataRoot, 'api') : path.join(root, '.local');
@@ -102,11 +102,11 @@ const server = http.createServer(async (req, res) => {
     assert(req.method === 'POST' && url.pathname === '/api/actions', '찾을 수 없는 API', 404);
     const input = await body(req);
     assert(input.confirm === 'REGTEST', '실행 확인이 필요합니다.');
-    const adminActions = ['bootstrap', 'experiment', 'recover', 'mine'];
+    const adminActions = ['bootstrap', 'experiment', 'recover', 'mine', 'fund'];
     if (adminActions.includes(input.action)) assert(role === 'admin', '관리자 권한이 필요합니다.', 403);
     assert([...adminActions, 'send'].includes(input.action), '허용되지 않은 동작');
     if (input.action === 'experiment') assert(scenarios.some(s => s.id === input.scenario), '알 수 없는 시나리오');
-    if (['mine', 'send'].includes(input.action)) assert(nodes.includes(input.node), '알 수 없는 노드');
+    if (['mine', 'send', 'fund'].includes(input.action)) assert(nodes.includes(input.node), '알 수 없는 노드');
     if (input.action === 'mine') assert(Number.isInteger(input.count) && input.count >= 1 && input.count <= 10, '블록 수는 1~10');
     if (input.action === 'send') {
       assert(role === 'admin' || role === input.node, '다른 노드의 지갑을 사용할 수 없습니다.', 403);
@@ -119,6 +119,7 @@ const server = http.createServer(async (req, res) => {
       if (input.action === 'experiment') return runScenario(input.scenario, log);
       if (input.action === 'recover') { await connect(); await sync(); return snapshot(); }
       if (input.action === 'mine') { const hashes = await mine(input.node, input.count); log('blocks', hashes); return hashes; }
+      if (input.action === 'fund') { await connect(); await sync(); const result = await fundNode(input.node, 10); log('funding', result); return result; }
       const dest = await address(input.to);
       const txid = await rpc(input.node, 'sendtoaddress', [dest, input.amount, '', '', false, true, null, 'unset', false, 1], true);
       log('transfer', { from: input.node, to: input.to, amount: input.amount, txid });
