@@ -63,9 +63,9 @@ try {
   assert.equal((await request('A', { action: 'experiment', scenario: 'block' })).status, 403);
   assert.equal((await request('A', { action: 'reset', resetConfirm: '초기화' })).status, 403);
   assert.equal((await request('A', { action: 'zero', node: 'A' })).status, 403);
-  assert.equal((await request('A', { action: 'mine', node: 'A', count: 1 })).status, 403);
+  assert.equal((await request('A', { action: 'mine', node: 'A', count: 1 })).status, 400);
   assert.equal((await request('A', { action: 'send', node: 'B', to: 'C', amount: 1 })).status, 403);
-  assert.equal((await request('admin', { action: 'mine', node: 'A', count: 999999 })).status, 400);
+  assert.equal((await request('admin', { action: 'mine', node: 'A', count: 1 })).status, 400);
   assert.equal((await request('admin', { action: 'experiment', scenario: 'signature', confirm: '' })).status, 400);
   const job = await request('admin', { action: 'experiment', scenario: 'signature' });
   assert.equal(job.status, 202);

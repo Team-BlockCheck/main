@@ -32,6 +32,8 @@ try { history = JSON.parse(await readFile(historyFile, 'utf8')); } catch (e) { i
 let busy = null;
 let currentEvents = [];
 const limit = 16384;
+// The login selection belongs to one authenticated browser session, never the server.
+const sessions = new Map();
 
 function roleFor(req) {
   const token = (req.headers.authorization || '').replace(/^Bearer /, '');
@@ -42,6 +44,13 @@ function roleFor(req) {
   return null;
 }
 function assert(ok, message, status = 400) { if (!ok) throw Object.assign(new Error(message), { status }); }
+function sessionFor(req, role) {
+  const token = req.headers['x-lab-session'];
+  if (token === undefined) return null;
+  const session = typeof token === 'string' ? sessions.get(token) : null;
+  assert(session && session.role === role, '접속 정보가 유효하지 않습니다. 로그아웃한 뒤 다시 접속하세요.', 401);
+  return session;
+}
 async function body(req) {
   let data = '';
   for await (const chunk of req) {
@@ -58,9 +67,9 @@ async function resetLab() {
   });
   return { reset: true, nodes: await snapshot() };
 }
-async function launch(kind, role, task, { clearHistory = false } = {}) {
+async function launch(kind, role, task, { clearHistory = false, jobSendMode = sendMode, psbtLab = true } = {}) {
   assert(!busy, '다른 작업이 실행 중입니다.', 409);
-  const record = { id: randomBytes(8).toString('hex'), kind, role, sendMode, startedAt: new Date().toISOString(), status: 'running', events: [] };
+  const record = { id: randomBytes(8).toString('hex'), kind, role, sendMode: jobSendMode, psbtLab, startedAt: new Date().toISOString(), status: 'running', events: [] };
   busy = record; currentEvents = record.events;
   const log = (step, data) => currentEvents.push({ at: new Date().toISOString(), step, data });
   // Respond immediately; progress and final evidence are available through /api/state.
@@ -94,7 +103,7 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Vary', 'Origin');
     }
     if (req.method === 'OPTIONS') {
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Lab-Session');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS'); res.writeHead(204); res.end(); return;
     }
     const url = new URL(req.url, 'http://localhost');
@@ -113,29 +122,39 @@ const server = http.createServer(async (req, res) => {
     }
     const role = roleFor(req);
     assert(role, '접속 키가 필요합니다.', 401);
+    const session = sessionFor(req, role);
+    const psbtLab = session?.psbtLab ?? true;
+    // A checked login is always protected, including on a legacy comparison server.
+    const requestSendMode = session ? (psbtLab ? 'protected' : 'standard') : sendMode;
+    if (req.method === 'POST' && url.pathname === '/api/session') {
+      const input = await body(req);
+      assert(input && typeof input.psbtLab === 'boolean', '실습 선택 값이 올바르지 않습니다.');
+      const sessionToken = randomBytes(32).toString('hex');
+      sessions.set(sessionToken, { role, psbtLab: input.psbtLab });
+      send(res, 200, { sessionToken, psbtLab: input.psbtLab }); return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/state') {
       const status = await snapshot();
       const recipientAddresses = Object.fromEntries(await Promise.all(nodes.map(async n => {
         try { return [n, await receivingAddress(n)]; } catch { return [n, null]; }
       })));
       const visibleNodes = role === 'admin' ? status : status.filter(n => n.id === role).map(({ id, online, active, balance, error }) => ({ id, online, active, balance, error }));
-      send(res, 200, { role, nodes: visibleNodes, recipientAddresses, scenarios, sendMode,
+      send(res, 200, { role, nodes: visibleNodes, recipientAddresses, scenarios, sendMode: requestSendMode, psbtLab,
         busy: busy && (role === 'admin' || busy.role === role) ? busy : busy ? { status: 'running', kind: '다른 사용자의 작업', events: [] } : null,
         history: role === 'admin' ? history : history.filter(r => r.role === role) }); return;
     }
     assert(req.method === 'POST' && url.pathname === '/api/actions', '찾을 수 없는 API', 404);
     const input = await body(req);
     assert(input.confirm === 'REGTEST', '실행 확인이 필요합니다.');
-    const adminActions = ['bootstrap', 'experiment', 'recover', 'mine', 'fund', 'zero', 'reset'];
+    const adminActions = ['bootstrap', 'experiment', 'recover', 'fund', 'zero', 'reset'];
     if (adminActions.includes(input.action)) assert(role === 'admin', '관리자 권한이 필요합니다.', 403);
     assert([...adminActions, 'send'].includes(input.action), '허용되지 않은 동작');
     if (input.action === 'experiment') assert(scenarios.some(s => s.id === input.scenario), '알 수 없는 시나리오');
-    if (['mine', 'send', 'fund', 'zero'].includes(input.action)) assert(nodes.includes(input.node), '알 수 없는 노드');
-    if (input.action === 'mine') assert(Number.isInteger(input.count) && input.count >= 1 && input.count <= 10, '블록 수는 1~10');
+    if (['send', 'fund', 'zero'].includes(input.action)) assert(nodes.includes(input.node), '알 수 없는 노드');
     if (input.action === 'send') {
       assert(role === 'admin' || role === input.node, '다른 노드의 지갑을 사용할 수 없습니다.', 403);
       assert(typeof input.to === 'string' && input.to.length <= 100, '수신 지갑 주소를 입력하세요.');
-      assert(typeof input.intentId === 'string', '로컬에서 생성한 신뢰된 송금 의도 ID가 필요합니다.');
+      if (psbtLab) assert(typeof input.intentId === 'string' && /^[a-f0-9]{32}$/.test(input.intentId), '로컬에서 생성한 신뢰된 송금 의도 ID가 필요합니다.');
       assert(typeof input.amount === 'number' && Number.isFinite(input.amount) && input.amount >= 0.00001 && input.amount <= 10, '송금액은 0.00001~10 BTC');
     }
     const job = await launch(input.action === 'experiment' ? input.scenario : input.action, role, async log => {
@@ -144,17 +163,16 @@ const server = http.createServer(async (req, res) => {
       if (input.action === 'bootstrap') return bootstrap(log);
       if (input.action === 'experiment') return runScenario(input.scenario, log);
       if (input.action === 'recover') { await connect(); await sync(); return snapshot(); }
-      if (input.action === 'mine') { const hashes = await mine(input.node, input.count); log('blocks', hashes); return hashes; }
       if (input.action === 'fund') { await connect(); await sync(); const result = await fundNode(input.node, 10); log('funding', result); return result; }
       if (input.action === 'zero') { await connect(); await sync(); const result = await zeroNodeBalance(input.node); log('balance-reset', result); return result; }
       const dest = input.to;
-      const intent = await loadIntent(input.intentId);
+      const intent = psbtLab ? await loadIntent(input.intentId) : null;
       log('transfer-plan', {
-        mode: sendMode,
-        intended: { from: intent.node, address: intent.address, amount: intent.amount },
+        mode: requestSendMode, psbtLab,
+        intended: intent ? { from: intent.node, address: intent.address, amount: intent.amount } : null,
         requested: { from: input.node, address: dest, amount: input.amount }
       });
-      inspectBeforeSigning(sendMode, 'intent', intent, {node:input.node,to:dest,amount:input.amount}, log);
+      if (psbtLab) inspectBeforeSigning(requestSendMode, 'intent', intent, {node:input.node,to:dest,amount:input.amount}, log);
       const validation = await rpc(input.node, 'validateaddress', [dest]);
       assert(validation.isvalid && validation.iswitness, '올바른 Regtest SegWit 주소가 아닙니다.');
       const recipientAddresses = Object.fromEntries(await Promise.all(nodes.map(async n => [n, await receivingAddress(n)])));
@@ -163,21 +181,26 @@ const server = http.createServer(async (req, res) => {
       // Construct an unsigned PSBT. Bitcoin Core identifies the change output.
       const funded = await rpc(input.node, 'walletcreatefundedpsbt', [[], [{[dest]:input.amount}], 0, {fee_rate:1, replaceable:false}, true], true);
       const decoded = await rpc(input.node, 'decodepsbt', [funded.psbt]);
-      const verification = inspectBeforeSigning(sendMode, 'psbt', intent, { decoded, changePosition: funded.changepos }, log);
-      const psbtOutputs = decodeOutputs(decoded).map((o, index) => ({
+      const verification = psbtLab ? inspectBeforeSigning(requestSendMode, 'psbt', intent, { decoded, changePosition: funded.changepos }, log) : null;
+      // Ordinary transfers still reject unreadable outputs and invalid change metadata.
+      // They have no locally trusted intent to compare against.
+      const outputs = decodeOutputs(decoded);
+      assert(Number.isInteger(funded.changepos) && funded.changepos >= -1 && funded.changepos < outputs.length && outputs.length <= 2,
+        'PSBT 출력 개수 또는 거스름돈 위치가 올바르지 않습니다.');
+      const psbtOutputs = outputs.map((o, index) => ({
         address: o.scriptPubKey?.address || null, amount: o.value, change: index === funded.changepos
       }));
       log('psbt-outputs', { outputs: psbtOutputs, fee: funded.fee });
-      if (verification.matched && sendMode === 'protected') log('psbt-verified', verification);
+      if (verification?.matched && requestSendMode === 'protected') log('psbt-verified', verification);
       const balancesBefore = await snapshot();
       log('balances-before', balancesBefore.map(n => ({node:n.id, balance:n.balance})));
       // Consume before signing: replaying the same intent must fail.
-      await consumeIntent(input.intentId);
+      if (psbtLab) await consumeIntent(input.intentId);
       const signed = await rpc(input.node, 'walletprocesspsbt', [funded.psbt], true);
       assert(signed.complete, 'PSBT 서명이 완료되지 않았습니다.');
       const finalized = await rpc(input.node, 'finalizepsbt', [signed.psbt]);
       assert(finalized.complete && finalized.hex, 'PSBT 최종 거래 생성 실패');
-      log('signed', { mode: sendMode, signedRecipient: dest, amount: input.amount });
+      log('signed', { mode: requestSendMode, psbtLab, signedRecipient: dest, amount: input.amount });
       const txid = await rpc(input.node, 'sendrawtransaction', [finalized.hex]);
       log('transfer', { from: input.node, to: recipientNode, address: dest, amount: input.amount, txid });
       try {
@@ -199,13 +222,13 @@ const server = http.createServer(async (req, res) => {
           return {node, before, after, delta: before == null || after == null ? null : Number((after - before).toFixed(8))};
         });
         log('balances-after', balances);
-        return { ...receipt, mode: sendMode, intendedAddress: intent.address,
-          requestAddress: dest, intentMatched: intent.address === dest,
-          psbtMatched: verification.matched, balances };
+        return { ...receipt, mode: requestSendMode, psbtLab, intendedAddress: intent?.address ?? null,
+          requestAddress: dest, intentMatched: intent ? intent.address === dest : null,
+          psbtMatched: verification?.matched ?? null, balances };
       } catch (error) {
         throw new Error(`거래는 전송됐지만 자동 확정을 완료하지 못했습니다. 중복 송금하지 말고 거래내역을 확인하세요. 거래 ID: ${txid}. ${error.message}`);
       }
-    }, { clearHistory: input.action === 'reset' });
+    }, { clearHistory: input.action === 'reset', jobSendMode: requestSendMode, psbtLab });
     send(res, 202, job);
   } catch (e) {
     send(res, e.status || 500, { error: e.status ? e.message : '요청 처리 실패. PC의 노드 상태와 서버 로그를 확인하세요.' });
