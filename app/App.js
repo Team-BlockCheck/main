@@ -7,7 +7,7 @@ const money = value => value == null ? "'초기 설정 필요'" : `${Number(valu
 function historySummary(record) {
   const transfer = record.evidence || record.events?.find(event => event.step === 'transfer')?.data;
   if (record.kind === 'send' && transfer?.from && transfer?.to && transfer?.amount != null) {
-    return `노드 ${transfer.from} → 노드 ${transfer.to} · ${money(transfer.amount)}`;
+    return `노드 ${transfer.from} → ${transfer.to ? `노드 ${transfer.to}` : transfer.address || '외부 주소'} · ${money(transfer.amount)}`;
   }
   return record.role === 'admin' ? '관리자' : `노드 ${record.role}`;
 }
@@ -27,6 +27,7 @@ export default function App() {
   const [to, setTo] = useState('');
   const [fundTarget, setFundTarget] = useState('');
   const [amount, setAmount] = useState('1');
+  const [intentId, setIntentId] = useState('');
   const [pending, setPending] = useState(null);
   const [error, setError] = useState('');
   const [detail, setDetail] = useState(null);
@@ -66,7 +67,10 @@ export default function App() {
     setSending(true);
     setError('');
     try {
-      await api('actions', { action: 'send', node: selected, to, amount: Number(amount), confirm: 'REGTEST' });
+      const destination = state?.recipientAddresses?.[to];
+      if (!destination) throw new Error('수신 노드의 지갑 주소를 불러오지 못했습니다.');
+      await api('actions', { action: 'send', node: selected, to: destination, amount: Number(amount), intentId: intentId.trim(), confirm: 'REGTEST' });
+      setIntentId('');
       await refresh();
     } catch (e) { setError(e.message); }
     finally { setSending(false); }
@@ -94,7 +98,7 @@ export default function App() {
       {tab === 'node' && <>
         <View style={s.section}><Text style={s.heading}>코인 보내기</Text></View>{admin && <View style={s.row}>{['A','B','C'].map(n => <Button key={n} title={`노드 ${n}`} secondary={selected !== n} onPress={() => chooseNode(n)} />)}</View>}
         <View style={[s.row, s.column]}><View style={[s.card, s.stackCard]}><Text style={s.subheading}>잔액</Text><Text style={s.metric}>{money(node?.balance)}</Text>{admin && <Button title="블록 1개 생성 · 거래 확정" disabled={busy || !node?.online || !ready} onPress={() => ask('mine', { node: selected, count: 1 })} />}{admin && <Pressable accessibilityRole="button" onPress={() => setTechnical(!technical)}><Text style={s.link}>{technical ? '접기' : '블록 해시와 피어 상세 보기'}</Text></Pressable>}{admin && technical && <View style={s.section}><Text style={s.label}>마지막 블록 해시</Text><Text selectable style={s.mono}>{node?.hash}</Text><Text style={s.label}>누적 작업량</Text><Text selectable style={s.mono}>{node?.chainwork}</Text>{node?.peers?.map((p,i) => <Text key={i} style={s.body}>{p.address} · {p.inbound ? '수신 연결' : '발신 연결'}</Text>)}</View>}</View>
-        <View style={[s.card, s.stackCard]}><Text style={s.label}>수신자 지정</Text><View style={s.row}>{['A','B','C'].filter(n => n !== selected).map(n => <Button key={n} title={`노드 ${n}`} secondary={to !== n} onPress={() => setTo(current => current === n ? '' : n)} />)}</View><Text style={s.label}>보낼 BTC</Text><Field accessibilityLabel="보낼 BTC" keyboardType="decimal-pad" value={amount} onChangeText={setAmount} /><Text style={s.caption}>수수료 1 sat/vB</Text><Button title={sending ? '송금 요청 중…' : '송금하기'} disabled={busy || !node?.online || node?.balance == null || !to || to === selected || !(Number(amount) >= 0.00001 && Number(amount) <= 10)} onPress={sendTransfer} /></View></View>
+        <View style={[s.card, s.stackCard]}><Text style={s.label}>수신자 지정</Text><View style={s.row}>{['A','B','C'].filter(n => n !== selected).map(n => <Button key={n} title={`노드 ${n}`} secondary={to !== n} onPress={() => setTo(current => current === n ? '' : n)} />)}</View>{!!to && <Text selectable style={s.mono}>수신 지갑 주소: {state?.recipientAddresses?.[to] || '불러오는 중'}</Text>}<Text style={s.label}>보낼 BTC</Text><Field accessibilityLabel="보낼 BTC" keyboardType="decimal-pad" value={amount} onChangeText={setAmount} /><Text style={s.label}>신뢰된 송금 의도 ID (로컬 터미널에서 생성)</Text><Field accessibilityLabel="송금 의도 ID" value={intentId} onChangeText={setIntentId} placeholder="32자리 의도 ID" /><Text style={s.caption}>먼저 로컬 터미널에서 node server/prepare-intent.mjs A B 1 실행. 송신 노드·수신 노드·금액을 현재 선택과 일치시키세요. 수수료 1 sat/vB</Text><Button title={sending ? '송금 요청 중…' : '송금하기'} disabled={busy || !node?.online || node?.balance == null || !to || !state?.recipientAddresses?.[to] || !/^[a-f0-9]{32}$/.test(intentId.trim()) || to === selected || !(Number(amount) >= 0.00001 && Number(amount) <= 10)} onPress={sendTransfer} /></View></View>
       </>}
       {tab === 'admin' && <><View style={s.section}><Text style={s.heading}>관리자</Text></View><View style={[s.card, s.stackCard]}><View style={s.row}>{['A','B','C'].map(n => <Button key={n} title={`노드 ${n}`} secondary={fundTarget !== n} onPress={() => setFundTarget(current => current === n ? '' : n)} />)}</View><View style={s.row}><Button title="10 BTC 추가" disabled={busy || !fundTarget} onPress={() => ask('fund', { node: fundTarget })} /><Button title="잔액 몰수" danger disabled={busy || !fundTarget} onPress={() => ask('zero', { node: fundTarget })} /></View></View></>}
       {tab === 'experiments' && <><View style={s.section}><Text style={s.heading}>보안 실험</Text><Text style={s.body}>처음에는 네트워크 분리부터 하나씩 진행하세요. 완료 후 결과 확인에서 검증 증거를 볼 수 있습니다.</Text></View>{!ready && <View style={s.note}><Text style={s.body}>먼저 실습 준비에서 지갑과 코인을 준비하세요.</Text></View>}<View style={s.table}>{state.scenarios.map((scenario,i) => <View key={scenario.id} style={[s.experimentRow, !wide && s.column]}><Text style={s.listNumber}>{i+1}.</Text><View style={{ flex: 1, gap: 8 }}><View style={s.row}><Text style={s.subheading}>{scenario.title}</Text><Tag warning={scenario.level.includes('상')}>난이도 {scenario.level}</Tag></View><Text style={s.body}>{scenario.detail}</Text></View><Button title="실험하기" secondary disabled={busy || !ready} onPress={() => ask('experiment', { scenario: scenario.id })} /></View>)}</View><Text style={s.caption}>포크 실험 후에는 우세 체인으로 다시 연결합니다. 51%는 원리 시연이며 대규모 공격 성능은 측정하지 않습니다.</Text></>}

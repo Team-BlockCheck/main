@@ -65,6 +65,17 @@ async function ensureNamedWallet(n, name) {
 export const ensureWallet = n => ensureNamedWallet(n, walletName(n));
 export const ensureMinerWallet = n => ensureNamedWallet(n, minerWalletName(n));
 export const address = (n, wallet = walletName(n)) => rpc(n, 'getnewaddress', ['', 'bech32'], wallet);
+// Stable labeled receiving address for the UI; do not generate a new one on each poll.
+export async function receivingAddress(n) {
+  const label = 'mitm-demo-recipient';
+  const addresses = await rpc(n, 'getaddressesbylabel', [label], true).catch(e => {
+    if (/Label not found|No addresses with label/i.test(e.message)) return null;
+    throw e;
+  });
+  if (addresses && Object.keys(addresses).length) return Object.keys(addresses)[0];
+  return rpc(n, 'getnewaddress', [label, 'bech32'], true);
+}
+
 export async function mine(n, count) {
   await ensureMinerWallet(n);
   return rpc(n, 'generatetoaddress', [count, await address(n, minerWalletName(n))]);
