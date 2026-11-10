@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const nodes = ['A', 'B', 'C'];
 export const dataRoot = process.env.LAB_TEST_DATA ? path.join(root, '.test-data', path.basename(process.env.LAB_TEST_DATA)) : path.join(root, 'lab-data');
-export const ports = process.env.LAB_TEST_DATA ? { A: 20443, B: 20543, C: 20643 } : { A: 19443, B: 19543, C: 19643 };
+export const ports = process.env.LAB_TEST_DATA ? { A: 20443, B: 20543, C: 20643 } : { A: 19743, B: 19543, C: 19643 };
 export const p2p = process.env.LAB_TEST_DATA ? { A: 20444, B: 20544, C: 20644 } : { A: 19444, B: 19544, C: 19644 };
 export const walletName = n => `lab-user-${n}`;
 export const minerWalletName = n => `lab-miner-${n}`;
@@ -65,6 +65,17 @@ async function ensureNamedWallet(n, name) {
 export const ensureWallet = n => ensureNamedWallet(n, walletName(n));
 export const ensureMinerWallet = n => ensureNamedWallet(n, minerWalletName(n));
 export const address = (n, wallet = walletName(n)) => rpc(n, 'getnewaddress', ['', 'bech32'], wallet);
+// Stable labeled receiving address for the UI; do not generate a new one on each poll.
+export async function receivingAddress(n) {
+  const label = 'mitm-demo-recipient';
+  const addresses = await rpc(n, 'getaddressesbylabel', [label], true).catch(e => {
+    if (/Label not found|No addresses with label/i.test(e.message)) return null;
+    throw e;
+  });
+  if (addresses && Object.keys(addresses).length) return Object.keys(addresses)[0];
+  return rpc(n, 'getnewaddress', [label, 'bech32'], true);
+}
+
 export async function mine(n, count) {
   await ensureMinerWallet(n);
   return rpc(n, 'generatetoaddress', [count, await address(n, minerWalletName(n))]);

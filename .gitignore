@@ -1,10 +1,29 @@
+# Local node state, wallets, cookies, auth keys and evidence captures
 lab-data/
 .test-data/
 .local/
 .tools/
-node-runtime.zip
-node-checksums.txt
+*.mitm
+.cookie
+wallet.dat
+
+# Dependencies and generated web assets
 node_modules/
-app/node_modules/
 app/dist/
 app/.expo/
+.venv-mitm/
+__pycache__/
+*.py[cod]
+
+# Local configuration and backup files
+.env
+.env.*
+!.env.example
+settings.json
+*.log
+*.before-*
+*.bak
+node-runtime.zip
+node-checksums.txt
+.DS_Store
+Thumbs.db
