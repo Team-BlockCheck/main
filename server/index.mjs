@@ -6,7 +6,14 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { root, dataRoot, nodes, snapshot, guard, rpc, connect, sync, mine, fundNode, zeroNodeBalance, address, receivingAddress } from './bitcoin.mjs';
 import { scenarios, runScenario, bootstrap } from './experiments.mjs';
-import { loadIntent, checkIntent, verifyPsbt, consumeIntent } from './intent.mjs';
+import { loadIntent, consumeIntent, psbtOutputs as decodeOutputs } from './intent.mjs';
+import { readSendMode, inspectBeforeSigning } from './send-policy.mjs';
+
+const sendMode = readSendMode(process.env.LAB_SEND_MODE);
+const host = process.env.LAB_HOST || '127.0.0.1';
+if (sendMode === 'vulnerable' && !['127.0.0.1','localhost','::1'].includes(host)) {
+  throw new Error('Vulnerable comparison mode is restricted to loopback.');
+}
 
 const local = process.env.LAB_TEST_DATA ? path.join(dataRoot, 'api') : path.join(root, '.local');
 await mkdir(local, { recursive: true });
@@ -53,7 +60,7 @@ async function resetLab() {
 }
 async function launch(kind, role, task, { clearHistory = false } = {}) {
   assert(!busy, '다른 작업이 실행 중입니다.', 409);
-  const record = { id: randomBytes(8).toString('hex'), kind, role, startedAt: new Date().toISOString(), status: 'running', events: [] };
+  const record = { id: randomBytes(8).toString('hex'), kind, role, sendMode, startedAt: new Date().toISOString(), status: 'running', events: [] };
   busy = record; currentEvents = record.events;
   const log = (step, data) => currentEvents.push({ at: new Date().toISOString(), step, data });
   // Respond immediately; progress and final evidence are available through /api/state.
@@ -112,7 +119,7 @@ const server = http.createServer(async (req, res) => {
         try { return [n, await receivingAddress(n)]; } catch { return [n, null]; }
       })));
       const visibleNodes = role === 'admin' ? status : status.filter(n => n.id === role).map(({ id, online, active, balance, error }) => ({ id, online, active, balance, error }));
-      send(res, 200, { role, nodes: visibleNodes, recipientAddresses, scenarios,
+      send(res, 200, { role, nodes: visibleNodes, recipientAddresses, scenarios, sendMode,
         busy: busy && (role === 'admin' || busy.role === role) ? busy : busy ? { status: 'running', kind: '다른 사용자의 작업', events: [] } : null,
         history: role === 'admin' ? history : history.filter(r => r.role === role) }); return;
     }
@@ -142,8 +149,12 @@ const server = http.createServer(async (req, res) => {
       if (input.action === 'zero') { await connect(); await sync(); const result = await zeroNodeBalance(input.node); log('balance-reset', result); return result; }
       const dest = input.to;
       const intent = await loadIntent(input.intentId);
-      // Check against the independent trusted local file before any signing.
-      checkIntent(intent, {node:input.node,to:dest,amount:input.amount});
+      log('transfer-plan', {
+        mode: sendMode,
+        intended: { from: intent.node, address: intent.address, amount: intent.amount },
+        requested: { from: input.node, address: dest, amount: input.amount }
+      });
+      inspectBeforeSigning(sendMode, 'intent', intent, {node:input.node,to:dest,amount:input.amount}, log);
       const validation = await rpc(input.node, 'validateaddress', [dest]);
       assert(validation.isvalid && validation.iswitness, '올바른 Regtest SegWit 주소가 아닙니다.');
       const recipientAddresses = Object.fromEntries(await Promise.all(nodes.map(async n => [n, await receivingAddress(n)])));
@@ -152,14 +163,21 @@ const server = http.createServer(async (req, res) => {
       // Construct an unsigned PSBT. Bitcoin Core identifies the change output.
       const funded = await rpc(input.node, 'walletcreatefundedpsbt', [[], [{[dest]:input.amount}], 0, {fee_rate:1, replaceable:false}, true], true);
       const decoded = await rpc(input.node, 'decodepsbt', [funded.psbt]);
-      const verified = verifyPsbt(decoded, intent, funded.changepos);
-      log('psbt-verified', {intentId:input.intentId, ...verified, fee:funded.fee});
+      const verification = inspectBeforeSigning(sendMode, 'psbt', intent, { decoded, changePosition: funded.changepos }, log);
+      const psbtOutputs = decodeOutputs(decoded).map((o, index) => ({
+        address: o.scriptPubKey?.address || null, amount: o.value, change: index === funded.changepos
+      }));
+      log('psbt-outputs', { outputs: psbtOutputs, fee: funded.fee });
+      if (verification.matched && sendMode === 'protected') log('psbt-verified', verification);
+      const balancesBefore = await snapshot();
+      log('balances-before', balancesBefore.map(n => ({node:n.id, balance:n.balance})));
       // Consume before signing: replaying the same intent must fail.
       await consumeIntent(input.intentId);
       const signed = await rpc(input.node, 'walletprocesspsbt', [funded.psbt], true);
       assert(signed.complete, 'PSBT 서명이 완료되지 않았습니다.');
       const finalized = await rpc(input.node, 'finalizepsbt', [signed.psbt]);
       assert(finalized.complete && finalized.hex, 'PSBT 최종 거래 생성 실패');
+      log('signed', { mode: sendMode, signedRecipient: dest, amount: input.amount });
       const txid = await rpc(input.node, 'sendrawtransaction', [finalized.hex]);
       log('transfer', { from: input.node, to: recipientNode, address: dest, amount: input.amount, txid });
       try {
@@ -174,7 +192,16 @@ const server = http.createServer(async (req, res) => {
         const receipt = { txid, from: input.node, to: recipientNode, address: dest, amount: input.amount,
           fee: -sent.fee, block, confirmations: sent.confirmations, recipientWalletVerified: !!received };
         log('confirmed', receipt);
-        return receipt;
+        const balancesAfter = await snapshot();
+        const balances = nodes.map(node => {
+          const before = balancesBefore.find(n => n.id === node)?.balance;
+          const after = balancesAfter.find(n => n.id === node)?.balance;
+          return {node, before, after, delta: before == null || after == null ? null : Number((after - before).toFixed(8))};
+        });
+        log('balances-after', balances);
+        return { ...receipt, mode: sendMode, intendedAddress: intent.address,
+          requestAddress: dest, intentMatched: intent.address === dest,
+          psbtMatched: verification.matched, balances };
       } catch (error) {
         throw new Error(`거래는 전송됐지만 자동 확정을 완료하지 못했습니다. 중복 송금하지 말고 거래내역을 확인하세요. 거래 ID: ${txid}. ${error.message}`);
       }
@@ -184,9 +211,9 @@ const server = http.createServer(async (req, res) => {
     send(res, e.status || 500, { error: e.status ? e.message : '요청 처리 실패. PC의 노드 상태와 서버 로그를 확인하세요.' });
   }
 });
-const host = process.env.LAB_HOST || '127.0.0.1';
 const port = Number(process.env.LAB_PORT || 8000);
 server.listen(port, host, () => {
-  console.log(`Regtest Lab: http://${host}:${port}`);
+  console.log(`Regtest Lab: http://${host}:${server.address().port}`);
+  console.log(`HTTP send mode: ${sendMode}`);
   console.log('접속 키 파일: .local/access.json');
 });

@@ -16,6 +16,33 @@ function Button({ title, onPress, disabled, secondary, danger }) {
 }
 function Tag({ children, warning }) { return <Text style={[s.tag, warning && { color: palette.orange }]}>{children}</Text>; }
 function Field(props) { return <TextInput placeholderTextColor="#8b939d" autoCapitalize="none" autoCorrect={false} style={s.input} {...props} />; }
+function TransferEvidence({record}) {
+  if (!record || record.kind !== 'send') return null;
+  const event = step => record.events?.find(e => e.step === step)?.data;
+  const plan = event('transfer-plan');
+  const intent = event('intent-check');
+  const psbt = event('psbt-check');
+  const receipt = event('confirmed');
+  const balances = event('balances-after');
+  const text = c => !c ? '실행 안 됨' : c.outcome === 'error' || c.matched === null || c.reason?.startsWith('PSBT 출력 검증 불가') ? '검증 불가 · 처리 중단' : c.matched ? '일치' : c.enforced ? '불일치 · 차단' : '불일치 · 차단 미적용';
+  return <View style={s.section}>
+    <Text style={s.heading}>송금 실험 결과</Text>
+    <Text style={s.subheading}>{record.sendMode === 'vulnerable' ? '검증 미적용 모드' : '검증 적용 모드'} · {record.status === 'passed' ? '작업 완료' : '작업 실패'}</Text>
+    {plan && <>
+      <Text style={s.label}>원래 수신 주소</Text><Text selectable style={s.mono}>{plan.intended.address}</Text>
+      <Text style={s.label}>서버가 받은 수신 주소</Text><Text selectable style={s.mono}>{plan.requested.address}</Text>
+    </>}
+    <Text style={s.body}>원래 의도 검사: {text(intent)}</Text>
+    <Text style={s.body}>PSBT 출력 검사: {text(psbt)}</Text>
+    {receipt ? <>
+      <Text style={s.label}>실제 거래 수신 주소</Text><Text selectable style={s.mono}>{receipt.address}</Text>
+      <Text style={s.body}>{receipt.amount} BTC · 확인 수 {receipt.confirmations}</Text>
+      <Text selectable style={s.mono}>TXID: {receipt.txid}</Text>
+    </> : <Text style={s.body}>{event('transfer') ? '전파 기록 있음 · 블록 포함 완료는 별도 확인 필요' : '이 작업에는 거래 전파 완료 기록이 없습니다.'}</Text>}
+    {balances?.map(b => <Text key={b.node} style={s.body}>노드 {b.node}: {money(b.before)} → {money(b.after)} · 변화 {b.delta == null ? '미확인' : b.delta + ' BTC'}</Text>)}
+    {!!record.error && <Text style={s.body}>{record.error}</Text>}
+  </View>;
+}
 export default function App() {
   const wide = useWindowDimensions().width > 900;
   const endpoint = Platform.OS === 'web' ? '' : 'http://192.168.0.10:8000';
@@ -88,6 +115,10 @@ export default function App() {
       <Text style={s.label}>접속 키</Text><Field value={key} onChangeText={setKey} secureTextEntry placeholder="접속 키 입력" />
       <Button title="접속하기" onPress={refresh} disabled={!key.trim()} />
     </View> : <>
+      <View style={s.banner}>
+        <Text style={s.subheading}>{state.sendMode === 'vulnerable' ? 'HTTP 비교 실험 · 검증 미적용' : 'HTTP 비교 실험 · 서명 전 검증 적용'}</Text>
+        <Text style={s.body}>{state.sendMode === 'vulnerable' ? '원래 송금 의도와 달라도 서명하는 취약 설계를 재현합니다. Bitcoin Core의 서명 검증 기능은 계속 동작합니다.' : '원래 송금 의도와 요청을 비교하고, PSBT 출력을 검사한 뒤 서명합니다.'}</Text>
+      </View>
       <View style={s.nav}><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.navContent}>{(admin ? [['overview', '대시보드'], ['node', '코인 보내기'], ['admin', '관리자'], ['history', '거래내역 확인']] : [['node', '송금하기'], ['history', '거래내역']]).map(([id, title]) => <Pressable accessibilityRole="tab" accessibilityState={{ selected: tab === id }} key={id} onPress={() => setTab(id)} style={[s.navItem, tab === id && s.navActive]}><Text style={{ color: tab === id ? palette.green : palette.muted, fontWeight: tab === id ? '600' : '400' }}>{title}</Text></Pressable>)}<View style={s.navLogout}><Button title="로그아웃" secondary onPress={() => { auth.current++; setConnected(false); setKey(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); }} /></View></ScrollView></View>
       {state.busy && <View style={s.banner}><Text style={s.heading}>{names[state.busy.kind] || '실습 작업'} 진행 중</Text></View>}
       {tab === 'overview' && <>
@@ -103,7 +134,7 @@ export default function App() {
       {tab === 'admin' && <><View style={s.section}><Text style={s.heading}>관리자</Text></View><View style={[s.card, s.stackCard]}><View style={s.row}>{['A','B','C'].map(n => <Button key={n} title={`노드 ${n}`} secondary={fundTarget !== n} onPress={() => setFundTarget(current => current === n ? '' : n)} />)}</View><View style={s.row}><Button title="10 BTC 추가" disabled={busy || !fundTarget} onPress={() => ask('fund', { node: fundTarget })} /><Button title="잔액 몰수" danger disabled={busy || !fundTarget} onPress={() => ask('zero', { node: fundTarget })} /></View></View></>}
       {tab === 'experiments' && <><View style={s.section}><Text style={s.heading}>보안 실험</Text><Text style={s.body}>처음에는 네트워크 분리부터 하나씩 진행하세요. 완료 후 결과 확인에서 검증 증거를 볼 수 있습니다.</Text></View>{!ready && <View style={s.note}><Text style={s.body}>먼저 실습 준비에서 지갑과 코인을 준비하세요.</Text></View>}<View style={s.table}>{state.scenarios.map((scenario,i) => <View key={scenario.id} style={[s.experimentRow, !wide && s.column]}><Text style={s.listNumber}>{i+1}.</Text><View style={{ flex: 1, gap: 8 }}><View style={s.row}><Text style={s.subheading}>{scenario.title}</Text><Tag warning={scenario.level.includes('상')}>난이도 {scenario.level}</Tag></View><Text style={s.body}>{scenario.detail}</Text></View><Button title="실험하기" secondary disabled={busy || !ready} onPress={() => ask('experiment', { scenario: scenario.id })} /></View>)}</View><Text style={s.caption}>포크 실험 후에는 우세 체인으로 다시 연결합니다. 51%는 원리 시연이며 대규모 공격 성능은 측정하지 않습니다.</Text></>}
       {tab === 'history' && <><View style={s.section}><Text style={s.heading}>거래내역 확인</Text></View>{!state.history.length && <Text style={s.body}>거래내역이 없습니다</Text>}<View style={s.table}>{state.history.map(r => <Pressable accessibilityRole="button" key={r.id} onPress={() => setDetail(r)} style={s.historyRow}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View><Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')} · {historySummary(r)}</Text><Text style={s.body}>{r.error || (r.kind === 'send' ? (r.status === 'passed' ? '송금 완료' : '송금 실패') : (r.status === 'passed' ? '처리 완료' : '처리 실패'))}</Text></Pressable>)}</View></>}
-      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></ScrollView></View></View></Modal>
+      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View><TransferEvidence record={detail} /><Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></ScrollView></View></View></Modal>
     </>}
     <Modal visible={!!pending} transparent animationType="fade" onRequestClose={() => { if (!sending) setPending(null); }}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card} keyboardShouldPersistTaps="handled"><Text style={s.heading}>{pendingTitle}</Text><Text style={s.body}>{pendingText}</Text>{!!error && <Text accessibilityRole="alert" style={{ color: palette.orange }}>{error}</Text>}<View style={s.row}><Button title={sending ? '요청 중…' : pending?.action === 'reset' ? '삭제하고 초기화' : '확인'} danger={pending?.action === 'reset'} onPress={execute} disabled={sending} /><Button title="취소" secondary onPress={() => setPending(null)} disabled={sending} /></View></ScrollView></View></View></Modal>
     {!!error && !pending && <View accessibilityRole="alert" style={s.banner}><Text style={{ color: palette.orange }}>{error}</Text></View>}
