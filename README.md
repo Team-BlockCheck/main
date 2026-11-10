@@ -1,231 +1,321 @@
-# BlockCheck — HTTP 송금 요청 변조 및 서명 전 검증 비교
+# 목차
 
-정보보호 및 보안 과목 프로젝트 · 팀 블록체크
+- [⓪ 접속 방법](#access)
+- [① 비트코인 거래 과정 이해](#lab-1)
+- [② 중간자 요청 변조의 영향 분석](#lab-2)
+- [③ 통신 보호와 거래 검증 비교](#lab-3) (미구현)
+- [④ 요청과 거래 상태 추적](#lab-4)
+- [⑤ PSBT 기반 서명 전 검증](#lab-5)
+- [⑥ 서명 전과 서명 후 변조 결과 비교](#lab-6) (미구현)
+- [⑦ 거래 기록을 통한 송금 결과 확인](#lab-7)
+- [⑧ 종료 방법](#shutdown)
 
-통합 브랜치: `leehc`
+<a id="access"></a>
+## ⓪ 접속 방법
 
-기존 `main`, 팀원의 PSBT 프로젝트, `http-mitm`의 원본 커밋을 병합하여 이력을 보존했다. ZIP에 담겨 있던 HTTP 비교 실습 코드는 이 폴더의 실행 소스에도 반영했다. 기여자와 원본 커밋은 [통합 이력](docs/INTEGRATION-HISTORY.md)에 정리했다.
+### 1. Bitcoin 노드 실행
 
-Bitcoin Core regtest 송금 웹 환경에서 HTTP 요청의 수신 주소를 변경하고, 서명 전 검증의 적용 여부에 따라 실제 송금 결과가 어떻게 달라지는지 비교한다.
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\lab.ps1 Start
+```
 
-**핵심 실험:** 사용자는 A → B, 1 BTC를 요청한다. 프록시가 요청의 수신 주소를 C로 변경한다. 검증 미적용 상태에서는 서버가 C 앞으로 거래를 서명하고, 검증 적용 상태에서는 원래 의도와 요청의 불일치를 발견하여 서명 전에 중단한다.
+### 2. 대시보드 실행
 
-이 실험은 전자서명을 위조하거나 Bitcoin P2P 패킷을 변경하는 실험이 아니다. **서명 전 입력이 바뀌면 유효한 서명도 사용자의 원래 의도와 다른 거래를 승인할 수 있다**는 점을 다룬다.
+새 PowerShell 창에서 실행한다.
 
-## 1. 이번 작업 범위
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\dashboard.ps1 Start `
+  -BindAddress 0.0.0.0
+```
 
-기존 팀원의 Bitcoin Core·Node.js·PSBT·웹 환경을 바탕으로 비교 실습 기능을 확장했다. 기존 기반 전체를 이번 브랜치에서 새로 개발한 것으로 보지 않는다.
+기본 서버 실행 모드는 `protected`이다.
 
-| 구분 | 이번 작업 내용 |
+### 3. 접속 주소
+
+```text
+현재 PC: http://127.0.0.1:8000
+다른 기기: http://192.168.0.10:8000
+접속 키: .local/access.json 파일 확인
+```
+
+`192.168.0.10`은 실습 PC의 IPv4 주소로 바꾼다. 주소는 `ipconfig`로 확인한다.
+
+관리자 접속에는 `.local/access.json`의 `admin` 키를 사용한다.
+
+로그인 화면의 `PSBT 실습`은 [PSBT 기반 서명 전 검증 실습](#lab-5)을 진행할 때만 체크한다.
+
+### 처음 실행하는 경우
+
+Node.js 22와 Bitcoin Core가 필요하다. 처음 실행할 때는 노드 시작 전에 설정과 웹 빌드를 준비한다.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\lab.ps1 Setup
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\dashboard.ps1 Install
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\dashboard.ps1 Build
+```
+
+Bitcoin Core 기본 경로는 `C:\Program Files\Bitcoin\daemon`이다. 웹 화면 수정 후에는 `Build`를 다시 실행한다.
+
+프로젝트의 `.tools`에 있는 Node.js를 사용한다면 해당 터미널에서 다음 설정을 적용한다.
+
+```powershell
+$labNode = Join-Path $PWD '.tools\node-v22.23.4-win-x64'
+$env:Path = "$labNode;$env:Path"
+node -v
+```
+
+### 실습에 사용하는 주소
+
+| 주소 | 용도 |
 |---|---|
-| 요청 변조 | mitmproxy addon `attack.py`에서 A의 송금 요청을 선별하여 `to`를 C 주소로 변경 |
-| 비교 모드 | 서버 시작 시 `protected` / `vulnerable` 선택. HTTP 요청으로 모드를 변경할 수 없음 |
-| 실행 도구 | 서버·관찰 프록시·변조 프록시 실행 PowerShell 스크립트 |
-| 결과 화면 | 원래 수신 주소, 전달된 주소, 의도·PSBT 검사, 실제 수신 주소, TXID·확인 수 및 잔액 변화 |
-| PSBT 호환 | v0 `tx.vout`과 v2 `outputs[].amount/script` 지원. 해석 불가 시 서명 중단 |
-| 화면 오류 수정 | 상세 창을 닫을 때 `null` 기록의 `kind`에 접근하던 오류 수정 |
-| 포트 정리 | 프록시 18080, A RPC 19743 적용. 포트 변경 도구에서 현재 설정값도 변경 가능하도록 정리 |
+| `http://127.0.0.1:8000` | 대시보드 직접 접속 |
+| `http://127.0.0.1:18080` | mitmproxy를 거쳐 접속하는 송금 화면 |
+| `http://127.0.0.1:8081` | mitmweb 요청 확인 화면 |
 
-생성형 AI를 코드 작성·수정 및 테스트 보조에 활용했다. 사용자 Windows 환경의 실습 관찰 결과와 제작 환경의 모의 테스트 결과는 구분하여 기록한다.
+요청 변조 실습은 서버 PC의 `127.0.0.1:18080`에서 진행한다. `vulnerable` 서버와 프록시는 외부 접속을 지원하지 않는다.
 
-## 2. 구성과 포트
+<a id="lab-1"></a>
+## ① 비트코인 거래 과정 이해
 
-브라우저 → mitmproxy 역방향 프록시 → Node.js 송금 API → Bitcoin Core regtest 노드 A·B·C.
+### 실습 순서
 
-| 구성 | 주소 / 포트 | 역할 |
-|---|---|---|
-| 원래 송금 사이트 | http://127.0.0.1:8000 | 프록시를 우회하는 직접 접속 |
-| 프록시 경유 사이트 | http://127.0.0.1:18080 | 관찰·주소 변조 실습에 사용 |
-| mitmweb 관리 화면 | 127.0.0.1:8081 | 요청 확인. 터미널 출력 URL에 토큰이 포함되면 그 URL 사용 |
-| A | RPC 19743 / P2P 19444 | 송신 노드 |
-| B | RPC 19543 / P2P 19544 | 원래 수신 노드 |
-| C | RPC 19643 / P2P 19644 | 공격자가 지정한 수신 노드 |
+1. 로그인 화면의 `PSBT 실습`을 체크하지 않고 관리자 키로 대시보드에 접속한다.
+2. 처음 사용하는 지갑이라면 `테스트 시작`으로 A, B, C 지갑을 준비한다.
+3. 관리자 메뉴에서 A를 선택하고 잔액이 부족하면 `10 BTC 추가`를 실행한다.
+4. `코인 보내기`에서 송신 노드 A와 수신 노드 B를 선택한다.
+5. 금액에 `1`을 입력하고 송금한다.
+6. 작업이 끝나면 `거래내역 확인`에서 해당 기록을 연다.
 
-8080은 실습 PC의 TNSLSNR과, 원래 A RPC 19443은 다른 서비스와 충돌하여 위 값으로 변경했다. 이 업로드본은 변경된 값을 기본으로 사용한다.
+송금 후 테스트 블록은 자동 생성된다.
 
-## 3. 준비
+### 확인할 내용
 
-- Windows PowerShell
-- Node.js 및 npm (`node -v`, `npm.cmd -v`로 확인)
-- Bitcoin Core의 `bitcoind.exe`, `bitcoin-cli.exe`
-- mitmproxy의 `mitmweb.exe`
+- 선택한 B의 주소와 서버가 받은 주소, 실제 거래의 수신 주소가 같은지 확인한다.
+- B의 잔액이 1 BTC 증가하고 A의 잔액이 1 BTC와 수수료만큼 감소했는지 확인한다.
+- 거래 ID, 블록 해시와 확인 수를 기록한다.
 
-Bitcoin Core 기본 검색 경로는 `C:\Program Files\Bitcoin\daemon`이다. 기본 경로가 다르면 `lab.ps1`의 `-BitcoinBin` 인수를 사용한다. 다른 폴더에서 같은 포트의 실습 노드를 실행 중이면 먼저 그 노드를 정상 종료한다.
+### 보완할 부분
 
-`.env`를 자동으로 읽는 구조가 아니다. HTTP 모드·Origin 등은 실행 스크립트에서 환경변수로 지정하며, 접속 키와 RPC 쿠키는 로컬에서 생성한다.
+- 거래 생성, 서명, 블록 생성을 나누어 실행하는 단계별 진행 기능
 
-## 4. 최초 실행
+<a id="lab-2"></a>
+## ② 중간자 요청 변조의 영향 분석
 
-이 README와 `lab.ps1`이 보이는 프로젝트 폴더에서 명령을 한 줄씩 실행한다.
+프록시에서 B의 주소를 C로 바꾸고 일반 송금에서 C로 송금되는지 확인한다.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\lab.ps1 Setup
-powershell -NoProfile -ExecutionPolicy Bypass -File .\lab.ps1 Start
-powershell -NoProfile -ExecutionPolicy Bypass -File .\dashboard.ps1 Install
-powershell -NoProfile -ExecutionPolicy Bypass -File .\dashboard.ps1 Build
-```
+### 준비
 
-기존 데이터가 있는 폴더에서는 `Setup`이 기존 설정을 보존한다. 해당 A 설정이 여전히 19443이면 노드를 종료한 상태에서 `configure-port.ps1 -PortA 19743`을 실행한 뒤 다시 시작한다. 새 업로드본을 받았다는 이유로 기존 데이터 전체를 초기화할 필요는 없다.
-
-### 창 1 — HTTP 서버
+mitmproxy 설치 여부를 확인한다.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start-http-lab.ps1 -Mode protected
+mitmweb --version
 ```
 
-서버 창은 켜둔다. http://127.0.0.1:8000 에 접속한다.
+기존 대시보드 서버만 `Ctrl+C`로 종료한다. 서버와 프록시는 각각 별도 창에서 실행한다.
 
-### 창 2 — 키 확인 및 원래 송금 의도 등록
+### 서버와 프록시 실행
 
-같은 프로젝트 폴더에서 별도 PowerShell을 열고 관리자 키를 확인한다.
+서버 창에서 검증 미적용 모드를 실행한다.
 
 ```powershell
-(Get-Content .\.local\access.json -Raw | ConvertFrom-Json).admin
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\start-http-lab.ps1 -Mode vulnerable
 ```
 
-사이트에서 관리자 로그인 → 필요한 경우 `테스트 시작`으로 지갑 준비 → 관리자 메뉴에서 A 선택 → 잔액이 부족하면 `10 BTC 추가`.
+프록시 창에서 주소 변경 기능을 실행한다.
 
 ```powershell
-node .\server\prepare-intent.mjs A B 1
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\start-mitm.ps1 -Mode attack
 ```
 
-이 명령은 **프록시가 변경하는 HTTP 요청과 별도로** 원래 A → B 송금 의도를 로컬에 저장한다. 출력된 32자리 의도 ID를 웹 화면에 입력한다. 의도는 15분 유효하며 서명 시도 전에 한 번 소비되므로 각 실험마다 새 ID를 만든다.
+### 실습 순서
 
-사이트에서 A → B, 1 BTC, 새 의도 ID로 정상 송금을 먼저 확인한다. 서버가 자동으로 테스트 블록을 생성하므로 별도 채굴 버튼은 필요하지 않다.
+1. `http://127.0.0.1:18080`에서 송금 화면을 열고 `PSBT 실습`을 체크하지 않은 채 로그인한다. 8000번으로 직접 접속하면 프록시를 거치지 않는다.
+2. 서버 창에 `HTTP send mode: vulnerable`이 출력되는지 확인한다.
+3. B와 C의 실습 전 잔액을 기록한다.
+4. 웹에서 A에서 B로 1 BTC를 보내도록 선택한다. 처음부터 C를 선택하지 않는다.
+5. 프록시 창에 출력된 mitmweb 관리 URL을 연다. 로그인 토큰이 포함된 URL이면 출력된 주소 전체를 사용한다.
+6. `POST /api/actions`의 `send` 요청에서 변경된 `to` 주소를 확인한다.
+7. 웹의 거래 상세에서 서버 수신 주소, 실제 거래와 잔액 변화를 확인한다.
 
-## 5. HTTP 관찰 실습
+브라우저에서 선택한 주소는 B이고 서버 수신 주소와 실제 수신 주소는 C인지 확인한다. C의 잔액은 1 BTC 증가해야 한다.
 
-### 창 3 — 프록시
+변조 전후 주소는 프록시 기록의 `original_to`, `forwarded_to`에서 확인한다. mitmweb의 Request에는 변경된 본문이 표시될 수 있으므로 두 값을 함께 확인한다. 일반 송금은 서버에 원래 송금 의도를 별도로 등록하지 않으므로 브라우저에서 선택한 주소와 프록시 기록을 실제 거래의 수신 주소와 비교하고 잔액 변화도 확인한다.
+
+<a id="lab-3"></a>
+## ③ 통신 보호와 거래 검증 비교
+
+### 구현된 부분
+
+- HTTP 요청의 수신 주소와 금액 관찰: [4번 실습](#lab-4)
+- 서명 전 요청 대조 및 PSBT 출력 검증: [5번 실습](#lab-5)
+
+### 보완할 부분
+
+- HTTPS 서버와 인증서 설정
+- 신뢰하지 않는 인증서를 이용한 가로채기의 차단 여부 확인
+- HTTP와 HTTPS의 정보 노출 및 변조 가능성 비교
+
+<a id="lab-4"></a>
+## ④ 요청과 거래 상태 추적
+
+### HTTP 요청 관찰
+
+기존 서버와 프록시만 `Ctrl+C`로 종료한 뒤 각각 별도 창에서 실행한다.
+
+서버 창:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start-mitm.ps1 -Mode observe
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\start-http-lab.ps1 -Mode protected
 ```
 
-`mitmweb`을 찾지 못하면 실행 파일의 실제 경로를 전달한다. 아래 경로는 예시이므로 설치 위치에 맞춘다.
+프록시 창:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start-mitm.ps1 -Mode observe -Mitmweb "C:\Program Files\mitmproxy\bin\mitmweb.exe"
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\start-mitm.ps1 -Mode observe
 ```
 
-1. 프록시가 출력한 mitmweb 관리 URL을 연다.
-2. 필터에 `~m POST & ~u /api/actions`를 입력한다.
-3. **송금 사이트는 http://127.0.0.1:18080 로 열어** 같은 키로 로그인한다.
-4. 새 `A B 1` 의도 ID를 만들고 A → B, 1 BTC를 보낸다.
-5. mitmweb의 Request에서 `action`, `node`, `to`, `amount`, `intentId`를 확인한다.
-6. 사이트의 거래내역에서 실제 완료 여부를 확인한다. HTTP `202`는 작업 접수이며 송금 완료를 의미하지 않는다.
+1. mitmweb의 필터에 `~m POST & ~u /api/actions`를 입력한다.
+2. 송금 화면은 `http://127.0.0.1:18080`으로 접속하고 `PSBT 실습`을 체크하지 않은 채 로그인한다.
+3. 웹에서 A에서 B로 1 BTC를 송금한다.
+4. 요청의 `action`, `node`, `to`, `amount`를 확인한다. 일반 송금에는 `intentId`가 없다.
+5. [2번 실습](#lab-2)의 변조 요청과 대조한다.
 
-## 6. 주소 변조와 방어 비교
+`observe`에서는 요청이 유지되고 `attack`에서는 수신 주소만 C로 변경되는지 확인한다.
 
-### 실험 A — 검증 미적용 + 주소 변조
+### Wireshark로 확인
 
-진행 중인 작업이 없을 때 창 1과 창 3에서 각각 `Ctrl+C`로 서버·프록시만 종료한다. Bitcoin 노드는 유지한다.
+Npcap의 루프백 캡처 인터페이스에서 수집하고 다음 표시 필터를 적용한다.
 
-창 1:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start-http-lab.ps1 -Mode vulnerable
+```text
+tcp.port == 18080 || tcp.port == 8000
 ```
 
-창 3:
+송금 요청 후 해당 TCP 스트림에서 프록시 전후의 수신 주소와 금액을 비교하고 요청 시각을 기록한다.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start-mitm.ps1 -Mode attack
-```
+### 서버 기록과 대조
 
-`Replacing recipient with C: bcrt1...` 메시지를 확인한다. `attack`은 mitmproxy 자체의 내장 공격 메뉴가 아니라 이 프로젝트 스크립트의 선택값이다.
+작업 기록은 거래 상세와 `.local/history.json`에서 확인한다.
 
-- 18080 사이트를 새로고침하고 **검증 미적용** 배너를 확인한다.
-- 창 2에서 `node .\server\prepare-intent.mjs A B 1`로 새 ID를 만든다.
-- B·C 잔액을 기록한 뒤, 웹에서도 **A → B, 1 BTC**를 선택한다.
-- 프록시는 수신 주소만 C로 바꾼다. 화면에서 처음부터 C를 선택하면 변조 비교 실험이 되지 않는다.
-- 거래내역의 최신 송금 기록을 열어 원래 B 주소와 전달된 C 주소, 실제 수신 주소, TXID·확인 수, 잔액 증감을 확인한다.
-
-예상 결과: 불일치를 기록하지만 차단하지 않아 C가 1 BTC를 받는다. 서버가 변경된 거래를 새로 유효하게 서명한 결과이며 기존 서명을 위조한 결과가 아니다. A 잔액은 송금액과 수수료만큼 감소한다.
-
-### 실험 B — 검증 적용 + 같은 주소 변조
-
-프록시는 `attack` 상태로 유지하고 창 1의 서버만 `Ctrl+C` 후 바꾼다.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start-http-lab.ps1 -Mode protected
-```
-
-18080 사이트를 새로고침하고 검증 적용 배너를 확인한다. **새 `A B 1` 의도 ID**로 같은 송금을 요청한다.
-
-예상 결과: 원래 의도 검사에서 불일치로 차단한다. 이 작업의 PSBT 생성·서명·전파가 실행되지 않는다. 따라서 이 화면은 **요청-의도 검사에서 차단된 증거**이며 PSBT 출력 검사에서 차단된 증거와 구분해야 한다.
-
-## 7. 결과 확인 방법
-
-송금 사이트의 **거래내역 확인 → 해당 코인 보내기 기록**을 연다.
-
-| 표시 항목 | 의미 |
+| 기록 | 의미 |
 |---|---|
-| 원래 수신 주소 | 로컬 의도 ID에 저장된 목적지 |
-| 서버가 받은 수신 주소 | 프록시 경유 후 서버에 전달된 목적지 |
-| 원래 의도 검사 | 원래 의도와 HTTP 요청 비교 |
-| PSBT 출력 검사 | 서명 예정 거래 출력과 원래 의도 비교 |
-| 실제 거래 수신 주소 | 서버가 블록 포함을 확인한 거래 결과 |
-| TXID / 확인 수 | 해당 거래 식별자와 블록 포함 이후 확인 수 |
-| 노드별 잔액 변화 | 작업 전후 잔액과 증감 |
+| `transfer-plan` | 서버가 받은 송금 요청 |
+| `intent-check` | 원래 송금 내용과 HTTP 요청의 일치 여부 (PSBT 검증 실습) |
+| `psbt-check` | PSBT의 수신 주소와 금액 검사 (PSBT 검증 실습) |
+| `psbt-outputs` | 서명 예정 거래의 출력과 수수료 |
+| `signed` | 서명 완료 |
+| `transfer` | 거래 제출과 거래 ID |
+| `confirmed` | 블록 포함을 확인한 거래 정보 |
+| `balances-before`, `balances-after` | 거래 전후의 노드별 잔액 |
 
-차단된 작업에는 실제 거래 수신 주소나 TXID가 없을 수 있다. `PSBT 출력 검증 불가`는 주소 불일치와 구분하여 처리하며, 해석할 수 없는 출력은 vulnerable에서도 서명하지 않는다.
+처음 비교 단계에서 차단된 작업에는 이후 단계의 기록이 없다. 프록시 캡처에는 접속 키가 포함될 수 있으므로 보고서에 사용할 화면에서는 인증 헤더를 가린다.
 
-각 실험은 지갑에 기존 잔액이 남아 있을 수 있으므로 잔액 자체보다 **실험 전후 증감**을 비교한다. 방어 모드가 바뀌어도 과거 기록은 남는다. 현재 배너와 별개로 **개별 기록의 모드·시각**을 확인한다.
+<a id="lab-5"></a>
+## ⑤ PSBT 기반 서명 전 검증
 
-## 8. 검증 결과 및 범위
+로그인할 때 `PSBT 실습`을 체크한다. 원래 송금 내용은 로컬 파일에 별도로 보관되며 요청 대조를 통과한 뒤 PSBT 출력을 검사한다.
 
-- 제작 환경: Node 자동 테스트 **20건**, Python addon 모형 테스트 **6건** 통과.
-- Node API 흐름 테스트는 모의 Bitcoin Core RPC를 사용한다. 실제 블록체인 검증을 대체하지 않는다.
-- 사용자 Windows 실습: HTTP 요청 관찰, protected 주소 불일치 차단, vulnerable A → C 1 BTC 완료 표시, 수정 후 웹 빌드 성공과 상세 창 닫기 정상 동작을 확인했다.
-- 거래 결과의 실제 주소·TXID·확인 수·잔액 증감은 결과 상세 창에서 확인하여 최종 보고서에 함께 기록한다.
-- HTTPS 인증서 비교, ARP Spoofing, 서명 후 출력 변조는 이번 HTTP 추가 실습 범위에 포함하지 않았다. 기존 보안 시나리오 전체를 오늘 새로 구현·검증했다는 의미도 아니다.
+### 정상 요청 확인
+
+1. 서버를 `protected`, 프록시를 `observe`로 실행한다. 실행 명령은 [4번 실습](#lab-4)을 따른다.
+2. 18080번 로그인 화면에서 `PSBT 실습`을 체크하고 접속한다.
+3. 로컬 터미널에서 `node .\server\prepare-intent.mjs A B 1`로 새 ID를 생성한다.
+4. 출력된 32자리 송금 의도 ID를 입력하고 A에서 B로 1 BTC를 보낸다.
+5. 거래 상세에서 원래 의도 검사와 PSBT 출력 검사가 모두 일치하는지 확인한다.
+6. PSBT에 B의 주소와 1 BTC가 포함되어 있고 그 뒤 서명 기록이 남는지 확인한다.
+
+송금 의도 ID는 생성 후 15분 안에 사용할 수 있다. 한 번 서명에 사용한 ID는 다시 쓸 수 없으므로 실습할 때마다 새로 발급한다.
+
+### 주소가 바뀐 요청 확인
+
+프록시 창만 `Ctrl+C`로 종료한 뒤 변조 모드로 다시 실행한다.
 
 ```powershell
-npm.cmd test
-py -m unittest discover -s tests -p "test_*.py"
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\start-mitm.ps1 -Mode attack
 ```
 
-실제 Core 통합 테스트 `npm.cmd run test:integration`은 실습 상태를 변경할 수 있는 별도 검증이며 이번 제작 환경에서는 실행하지 않았다.
+새 ID로 A에서 B로 1 BTC를 요청한다. 의도 검사에서 불일치로 차단되고 B와 C의 잔액이 유지되는지 확인한다.
 
-## 9. 주요 파일
+HTTP 주소 변경은 `intent-check`에서 차단되므로 PSBT 출력 검사는 실행되지 않는다.
 
-| 파일 | 용도 |
-|---|---|
-| `attack.py` | 관찰 / A 송금 요청의 수신 주소 변경 |
-| `start-http-lab.ps1` | HTTP 서버 모드와 허용 Origin 설정 |
-| `start-mitm.ps1` | 18080 프록시와 8081 관리 화면 실행 |
-| `server/send-policy.mjs` | 검사 단계의 비교 및 차단 정책 |
-| `server/intent.mjs` | 의도 보관·검증·일회 소비, PSBT v0/v2 출력 검사 |
-| `server/index.mjs` | 송금 API, 서명·전파·확정 및 결과 기록 |
-| `server/prepare-intent.mjs` | 신뢰된 로컬 터미널에서 송금 의도 생성 |
-| `app/App.js` | 결과 요약과 상세 화면, 닫기 null 처리 |
-| `server/*.test.mjs`, `tests/test_attack.py` | 자동 테스트 |
-| `docs/HTTP-LAB-RESULTS.md` | 실습 관찰과 결과 작성 양식 |
-| `docs/CHANGES-HTTP-LAB.md` | 수정 내역과 알려진 범위 |
-| `GITHUB-UPLOAD.md` | 브랜치 생성·업로드 및 PR 안내 |
+### PSBT 출력 검사만 확인
 
-## 10. 업로드 제외 항목
+PSBT 출력이 원래 주소와 다를 때 차단하는 로직은 다음 단위 테스트로 확인한다.
 
-`.local/`에는 접속 키·신뢰된 의도·실행 기록·프록시 캡처가, `lab-data/`에는 지갑·노드 데이터가 저장된다. 이들은 저장소에 올리지 않는다. `.gitignore`에 로컬 데이터·의존성·빌드 결과·백업 파일을 등록했다.
+```powershell
+node --test --test-name-pattern "protected rejects PSBT output mutation" .\server\send-policy.test.mjs
+```
 
-프록시 flow 캡처에는 인증 토큰이 포함될 수 있으므로 캡처 원본 대신 필요한 값을 가린 증거를 보고서에 사용한다. 웹 업로드는 `.gitignore`가 파일 선택을 대신해주지 않으므로 이 정리본의 소스만 업로드한다.
+이 테스트는 모의 PSBT 출력을 사용한다.
 
-## 11. 종료 및 오류 해결
+### 보완할 부분
 
-- 종료: 서버·프록시에서 `Ctrl+C`, 프로젝트에서 `powershell -NoProfile -ExecutionPolicy Bypass -File .\lab.ps1 Stop`.
-- 사이트가 JSON으로 “웹 빌드가 없습니다”를 표시하면 `npm.cmd --prefix app run build -- --clear` 성공 후 새로고침.
-- 화면 수정 반영: 빌드 후 `Ctrl+F5`. Windows PowerShell로 한글 소스를 수정할 때 읽기·쓰기 인코딩을 명시하거나 UTF-8을 지원하는 편집기를 사용한다.
-- 포트 충돌: 점유 프로세스를 확인한다. 프록시 포트를 변경한다면 `start-mitm.ps1`의 listen port와 `start-http-lab.ps1`의 Origin을 함께 변경한다.
-- `mitmweb`을 못 찾으면 새 터미널을 열거나 `-Mitmweb`에 실제 실행 파일 경로를 전달한다.
-- 기존 실행 폴더는 유지하고 업로드 작업은 별도 폴더에서 진행한다. 이 정리본은 제공받은 팀 코드와 오늘 수정 사항을 바탕으로 하며 원격 main의 최신 변경을 자동 병합한 결과는 아니다. PR에서 차이를 확인한 후 통합한다.
+- 실제 Bitcoin Core에서 생성한 PSBT의 출력만 변경하는 실습 기능
+- 거스름돈 주소의 지갑 소유 여부와 수수료 상한 검증
 
-상세 실습 순서는 [HTTP-LAB-GUIDE.md](HTTP-LAB-GUIDE.md)를 참고한다.
+<a id="lab-6"></a>
+## ⑥ 서명 전과 서명 후 변조 결과 비교
 
-## 참고
+### 구현된 부분
 
-- [mitmproxy 설치](https://docs.mitmproxy.org/stable/overview/installation/)
-- [mitmproxy reverse proxy](https://docs.mitmproxy.org/stable/concepts/modes/#reverse-proxy)
-- [Bitcoin Core decodepsbt 응답 형식](https://bitcoincore.org/en/doc/32.0.0/rpc/rawtransactions/decodepsbt/)
+- 정상 요청의 B 송금: [1번 실습](#lab-1)
+- 서명 전 수신 주소 변조와 C 송금: [2번 실습](#lab-2)
+- 보호 모드에서 변조 요청 차단: [5번 실습](#lab-5)
 
+### 보완할 부분
 
+- 기존 서명을 유지한 채 서명 후 수신 출력을 변경하는 기능
+- 원본 거래와 변조 거래의 `testmempoolaccept` 결과 및 거부 사유 비교
 
+<a id="lab-7"></a>
+## ⑦ 거래 기록을 통한 송금 결과 확인
+
+### 실습 순서
+
+1. `거래내역 확인`에서 실습한 시각의 송금 기록을 연다. A 계정에서는 `거래내역` 메뉴를 사용한다.
+2. 기록에 표시된 송금 방식이 `일반 송금`인지 `PSBT 검증 실습`인지 확인한다.
+3. 서버 수신 주소와 실제 거래 수신 주소를 대조한다. 일반 송금은 브라우저에서 선택한 주소와 프록시 기록을 기준으로 비교하고, PSBT 검증 실습은 저장된 원래 수신 주소와 비교한다.
+4. 서명 여부, 거래 ID와 확인 수를 기록한다. PSBT 검증 실습은 의도 검사와 PSBT 검사 결과도 기록한다.
+5. A, B, C의 거래 전후 잔액과 증감을 확인한다.
+
+| 실습 | 사용자가 선택한 주소 | 서버 수신 주소 | 실제 송금 결과 |
+|---|---|---|---|
+| 일반 송금, 정상 요청 | B | B | B가 1 BTC 수신 |
+| 일반 송금, 변조 요청 | B | C | C가 1 BTC 수신 |
+| PSBT 검증 실습, 변조 요청 | B | C | 요청 비교에서 차단, 해당 작업의 거래 없음 |
+
+차단된 작업은 거래 ID와 확인 수가 없는 것이 정상이다. 요청 비교에서 차단되면 자동 잔액 스냅샷도 생성되지 않으므로 대시보드에서 작업 전후 잔액을 직접 기록한다. 기존 거래가 남아 있으므로 잔액 자체보다 이번 작업으로 변한 금액을 비교한다.
+
+### Bitcoin Core에서 직접 확인
+
+완료된 거래의 ID를 `$txid`에 입력한다.
+
+```powershell
+$txid = '거래내역에서 복사한 거래 ID'
+$nodeA = (Resolve-Path .\lab-data\A).Path
+$bitcoinCli = 'C:\Program Files\Bitcoin\daemon\bitcoin-cli.exe'
+$tx = & $bitcoinCli -regtest "-datadir=$nodeA" -rpcport=19743 `
+  -rpcwallet=lab-user-A gettransaction $txid | ConvertFrom-Json
+$tx | Select-Object txid, confirmations, blockhash, amount, fee
+& $bitcoinCli -regtest "-datadir=$nodeA" -rpcport=19743 `
+  decoderawtransaction $tx.hex
+```
+
+`confirmations`는 확인 수이고 `blockhash`는 거래가 포함된 블록의 해시이다. 마지막 명령의 `vout`에서 실제 수신 주소와 금액을 확인한다. A로 돌아오는 거스름돈 출력과 수신자에게 보낸 출력을 구분한다.
+
+실습 기록에는 송금 방식, 선택한 주소, 전달된 주소, 실제 수신 주소, 송금액, 검사 결과, 거래 ID, 블록 해시와 잔액 변화를 남긴다. 기록 양식은 [실습 결과 기록](docs/HTTP-LAB-RESULTS.md)을 참고한다.
+
+<a id="shutdown"></a>
+## ⑧ 종료 방법
+
+서버 창과 프록시 창에서 각각 `Ctrl+C`로 종료한다. Bitcoin 노드도 종료하려면 프로젝트 폴더에서 다음 명령을 실행한다.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\lab.ps1 Stop
+```
