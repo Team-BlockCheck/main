@@ -1,0 +1,260 @@
+// API control-flow checks with a fake Core adapter, NOT real blockchain validation.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,writeFile,mkdir,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {spawn} from 'node:child_process';
+
+async function fixture(mode, version=0) {
+  const root = await mkdtemp(path.join(tmpdir(),'blockcheck-http-'));
+  for (const name of ['index.mjs','intent.mjs','send-policy.mjs']) {
+    await writeFile(path.join(root,name),await readFile(new URL(name,import.meta.url)));
+  }
+  await writeFile(path.join(root,'bitcoin.mjs'), `
+import {writeFile} from 'node:fs/promises';
+export const root = ${JSON.stringify(root)};
+export const dataRoot = root;
+export const nodes = ['A','B','C'];
+export const guard = async()=>{};
+export const connect = async()=>{};
+export const sync = async()=>{};
+export const mine = async(node,count)=>{await writeFile(root+'/mined.json',JSON.stringify({node,count}));return ['test-block'];};
+export const fundNode = async()=>({});
+export const zeroNodeBalance = async()=>({});
+export const address = async n=>'bcrt1q'+n;
+export const receivingAddress = address;
+export const snapshot = async()=>nodes.map(id=>({id,online:true,balance:10}));
+let recipient; const calls=[];
+export async function rpc(n,method,params) {
+ calls.push(method); await writeFile(root+'/calls.json',JSON.stringify(calls));
+ if(method==='validateaddress')return {isvalid:true,iswitness:true};
+ if(method==='walletcreatefundedpsbt'){recipient=Object.keys(params[1][0])[0];return {psbt:'unsigned',changepos:${version === 2 ? 1 : -1},fee:0.00001};}
+ if(method==='decodepsbt')return ${version == 2 ? "{psbt_version:2,output_count:2,outputs:[{amount:1,script:{address:recipient,hex:'0014abcd'}},{amount:0.5,script:{address:'bcrt1qchange',hex:'0014defa'},bip32_derivs:[]}]}" : version == 99 ? "{psbt_version:2,output_count:1,outputs:[{amount:1,script:'0014abcd'}]}" : "{tx:{vout:[{value:1,scriptPubKey:{address:recipient}}]}}"};
+ if(method==='walletprocesspsbt')return {complete:true,psbt:'signed'};
+ if(method==='finalizepsbt')return {complete:true,hex:'0011'};
+ if(method==='sendrawtransaction')return 'test-txid';
+ if(method==='gettransaction')return {confirmations:1,fee:-0.00001};
+ throw new Error('Unexpected fixture call '+method);
+}
+`);
+  await writeFile(path.join(root,'experiments.mjs'), "export const scenarios=[];export const bootstrap=async()=>({});export const runScenario=async()=>({});");
+  const child = spawn(process.execPath,[path.join(root,'index.mjs')],{
+    env:{...process.env,LAB_TEST_DATA:'',LAB_SEND_MODE:mode,LAB_HOST:'127.0.0.1',LAB_PORT:'0',LAB_ORIGINS:'http://127.0.0.1:18080'},stdio:['ignore','pipe','pipe']
+  });
+  let output=''; let errors='';
+  child.stdout.on('data',d=>output+=d);
+  child.stderr.on('data',d=>errors+=d);
+  let port;
+  for(let i=0;i<200;i++){
+    const found=output.match(/Regtest Lab: http:\/\/127\.0\.0\.1:(\d+)/);
+    if(found){port=Number(found[1]);break;}
+    if(child.exitCode!==null)throw new Error(errors);
+    await new Promise(r=>setTimeout(r,10));
+  }
+  if(!port)throw new Error('Fixture did not start: '+errors);
+  const keys=JSON.parse(await readFile(path.join(root,'.local/access.json'),'utf8'));
+  const request=async(payload,role='admin',origin,sessionToken,endpoint=payload?'actions':'state')=>{
+    const headers={Authorization:'Bearer '+keys[role]};
+    if(origin)headers.Origin=origin;
+    if(sessionToken!==undefined)headers['X-Lab-Session']=sessionToken;
+    if(payload)headers['Content-Type']='application/json';
+    return fetch('http://127.0.0.1:'+port+'/api/'+endpoint,{
+      method:payload?'POST':'GET',headers,...(payload?{body:JSON.stringify({confirm:'REGTEST',...payload})}:{})
+    });
+  };
+  const session=async(psbtLab,role='admin')=>{
+    const response=await request({psbtLab},role,undefined,undefined,'session');
+    assert.equal(response.status,200);
+    const result=await response.json();assert.equal(result.psbtLab,psbtLab);
+    assert.match(result.sessionToken,/^[a-f0-9]{64}$/);return result.sessionToken;
+  };
+  const preflight=async()=>fetch('http://127.0.0.1:'+port+'/api/session',{
+    method:'OPTIONS',headers:{Origin:'http://127.0.0.1:18080','Access-Control-Request-Headers':'Authorization, Content-Type, X-Lab-Session'}
+  });
+  const intent=async()=>{
+    const id='a'.repeat(32);await mkdir(path.join(root,'.local/trusted-intents'),{recursive:true});
+    await writeFile(path.join(root,'.local/trusted-intents',id+'.json'),JSON.stringify({node:'A',address:'bcrt1qB',amount:1,createdAt:Date.now()}));return id;
+  };
+  const finish=async response=>{
+    assert.equal(response.status,202);
+    const {id}=await response.json();
+    for(let i=0;i<200;i++){
+      const state=await(await request()).json();const record=state.history.find(r=>r.id===id);
+      if(record)return record;
+      await new Promise(r=>setTimeout(r,10));
+    }throw new Error('Job timeout');
+  };
+  const close=async()=>{child.kill();await new Promise(r=>child.exitCode!==null?r():child.once('exit',r));await rm(root,{recursive:true,force:true});};
+  return {root,request,session,preflight,intent,finish,close};
+}
+
+test('authenticated login stores independent checkbox selections and permits the session header',async()=>{
+ const f=await fixture('vulnerable');try{
+  assert.equal((await f.request({psbtLab:false},'unknown',undefined,undefined,'session')).status,401);
+  for(const psbtLab of [undefined,'false',0,null]){
+   assert.equal((await f.request({psbtLab},'A',undefined,undefined,'session')).status,400);
+  }
+  const ordinary=await f.session(false,'A');const lab=await f.session(true,'A');
+  assert.notEqual(ordinary,lab);
+  const ordinaryState=await(await f.request(null,'A',undefined,ordinary)).json();
+  const labState=await(await f.request(null,'A',undefined,lab)).json();
+  assert.equal(ordinaryState.psbtLab,false);assert.equal(ordinaryState.sendMode,'standard');
+  assert.equal(labState.psbtLab,true);assert.equal(labState.sendMode,'protected');
+  const legacyState=await(await f.request(null,'A')).json();
+  assert.equal(legacyState.psbtLab,true);assert.equal(legacyState.sendMode,'vulnerable');
+  const preflight=await f.preflight();assert.equal(preflight.status,204);
+  assert.match(preflight.headers.get('access-control-allow-headers'),/X-Lab-Session/i);
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('ordinary session sends without an intent ID, confirms, and leaves trusted intents untouched',async()=>{
+ const f=await fixture('protected');try{
+  const id=await f.intent();const token=await f.session(false,'A');
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qC',amount:1,psbtLab:true,sendMode:'protected'},'A',undefined,token));
+  assert.equal(record.status,'passed');assert.equal(record.sendMode,'standard');assert.equal(record.psbtLab,false);
+  assert.equal(record.evidence.address,'bcrt1qC');assert.equal(record.evidence.mode,'standard');
+  assert.equal(record.evidence.psbtLab,false);assert.equal(record.evidence.intendedAddress,null);
+  assert.equal(record.evidence.intentMatched,null);assert.equal(record.evidence.psbtMatched,null);
+  assert.equal(record.events.find(e=>e.step==='transfer-plan').data.intended,null);
+  assert.equal(record.events.some(e=>['intent-check','psbt-check','psbt-verified'].includes(e.step)),false);
+  assert.equal(record.events.find(e=>e.step==='confirmed').data.confirmations,1);
+  const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
+  for(const method of ['walletcreatefundedpsbt','decodepsbt','walletprocesspsbt','finalizepsbt','sendrawtransaction','gettransaction'])assert(calls.includes(method));
+  assert.deepEqual(JSON.parse(await readFile(path.join(f.root,'mined.json'),'utf8')),{node:'A',count:1});
+  const original=JSON.parse(await readFile(path.join(f.root,'.local/trusted-intents',id+'.json'),'utf8'));
+  assert.equal(original.address,'bcrt1qB');
+ }finally{await f.close();}
+});
+
+test('checked session always requires an ID and blocks tampering even on a comparison server',async()=>{
+ const f=await fixture('vulnerable');try{
+  const token=await f.session(true,'A');const input={action:'send',node:'A',to:'bcrt1qC',amount:1,psbtLab:false,sendMode:'vulnerable'};
+  for(const intentId of [undefined,'','invalid']){
+   assert.equal((await f.request({...input,intentId},'A',undefined,token)).status,400);
+  }
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+  const id=await f.intent();const record=await f.finish(await f.request({...input,intentId:id},'A',undefined,token));
+  assert.equal(record.status,'failed');assert.equal(record.sendMode,'protected');assert.equal(record.psbtLab,true);
+  assert(record.events.some(e=>e.step==='intent-check'&&e.data.matched===false&&e.data.enforced));
+  assert.equal(record.events.some(e=>e.step==='signed'),false);
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+for(const mode of ['protected','vulnerable'])test(`body flags or an omitted session cannot enable ID-free sends in ${mode} mode`,async()=>{
+ const f=await fixture(mode);try{
+  await f.session(false,'A');
+  assert.equal((await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1,psbtLab:false,sendMode:'standard'},'A')).status,400);
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('invalid, empty, or wrong-role session tokens are rejected without fallback or RPC',async()=>{
+ const f=await fixture('protected');try{
+  const token=await f.session(false,'A');
+  for(const [role,sessionToken] of [['A','invalid'],['A',''],['B',token],['admin',token]]){
+   assert.equal((await f.request(null,role,undefined,sessionToken)).status,401);
+   assert.equal((await f.request({action:'send',node:role==='A'?'A':'B',to:'bcrt1qC',amount:1},role,undefined,sessionToken)).status,401);
+  }
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('two same-role sessions retain different send rules and record their own modes',async()=>{
+ const f=await fixture('vulnerable');try{
+  const lab=await f.session(true,'A');const ordinary=await f.session(false,'A');
+  const input={action:'send',node:'A',to:'bcrt1qB',amount:1};
+  assert.equal((await f.request(input,'A',undefined,lab)).status,400);
+  const plainRecord=await f.finish(await f.request(input,'A',undefined,ordinary));
+  const id=await f.intent();const labRecord=await f.finish(await f.request({...input,intentId:id},'A',undefined,lab));
+  assert.equal(plainRecord.status,'passed');assert.equal(plainRecord.sendMode,'standard');assert.equal(plainRecord.psbtLab,false);
+  assert.equal(labRecord.status,'passed');assert.equal(labRecord.sendMode,'protected');assert.equal(labRecord.psbtLab,true);
+  assert.equal(labRecord.evidence.psbtMatched,true);
+  assert.equal(plainRecord.evidence.psbtMatched,null);
+  const states=await Promise.all([ordinary,lab].map(async token=>(await f.request(null,'A',undefined,token)).json()));
+  assert.deepEqual(states.map(s=>[s.psbtLab,s.sendMode]),[[false,'standard'],[true,'protected']]);
+ }finally{await f.close();}
+});
+
+for(const version of [0,2,99])test(`ordinary session retains PSBT schema checks for fixture version ${version}`,async()=>{
+ const f=await fixture('protected',version);try{
+  const token=await f.session(false,'A');
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1,intentId:'ignored-invalid-id'},'A',undefined,token));
+  assert.equal(record.status,version===99?'failed':'passed');
+  const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
+  assert.equal(calls.includes('walletprocesspsbt'),version!==99);
+  assert.equal(calls.includes('sendrawtransaction'),version!==99);
+  if(version===2)assert.equal(record.events.find(e=>e.step==='psbt-outputs').data.outputs[1].change,true);
+ }finally{await f.close();}
+});
+
+test('protected API blocks altered recipient before any PSBT or signing RPC',async()=>{
+ const f=await fixture('protected');try{
+  const id=await f.intent();
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qC',amount:1,intentId:id}));
+  assert.equal(record.status,'failed');
+  assert(record.events.some(e=>e.step==='intent-check'&&!e.data.matched&&e.data.enforced));
+  assert.equal(record.events.some(e=>e.step==='transfer'),false);
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+test('vulnerable API signs changed destination; mode cannot be overridden by request',async()=>{
+ const f=await fixture('vulnerable');try{
+  const id=await f.intent();
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qC',amount:1,intentId:id,sendMode:'protected'}));
+  assert.equal(record.status,'passed');assert.equal(record.sendMode,'vulnerable');
+  assert.equal(record.evidence.address,'bcrt1qC');assert.equal(record.evidence.intendedAddress,'bcrt1qB');
+  assert.equal(record.evidence.psbtMatched,false);
+  assert(record.events.some(e=>e.step==='signed'));
+  const replay=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qC',amount:1,intentId:id}));
+  assert.equal(replay.status,'failed');assert.equal(replay.events.some(e=>e.step==='signed'),false);
+ }finally{await f.close();}
+});
+test('removed manual mining action is rejected without generating a block',async()=>{
+ const f=await fixture('protected');try{
+  for(const role of ['admin','A']){
+   assert.equal((await f.request({action:'mine',node:'A',count:1},role)).status,400);
+  }
+  const state=await(await f.request()).json();
+  assert.equal(state.busy,null);assert.deepEqual(state.history,[]);
+  await assert.rejects(readFile(path.join(f.root,'mined.json')),{code:'ENOENT'});
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('normal protected API, role checks and proxy origin allowlist',async()=>{
+ const f=await fixture('protected');try{
+  const id=await f.intent();
+  assert.equal((await f.request({action:'bootstrap'},'A')).status,403);
+  assert.equal((await f.request({action:'send',node:'B',to:'bcrt1qC',amount:1,intentId:id},'A')).status,403);
+  assert.equal((await f.request(null,'admin','http://127.0.0.1:18080')).status,200);
+  assert.equal((await f.request(null,'admin','http://untrusted.invalid')).status,403);
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1,intentId:id,sendMode:'vulnerable'}));
+  assert.equal(record.status,'passed');assert.equal(record.sendMode,'protected');
+  assert.equal(record.evidence.address,'bcrt1qB');assert.equal(record.evidence.psbtMatched,true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(f.root,'mined.json'),'utf8')),{node:'A',count:1});
+  assert.equal(record.events.find(e=>e.step==='confirmed').data.confirmations,1);
+  assert.equal(record.evidence.block,'test-block');
+ }finally{await f.close();}
+});
+
+for(const mode of ['protected','vulnerable'])test(`v2 API end-to-end in ${mode} mode`,async()=>{
+ const f=await fixture(mode,2);try{
+  const id=await f.intent();const to=mode==='protected'?'bcrt1qB':'bcrt1qC';
+  const r=await f.finish(await f.request({action:'send',node:'A',to,amount:1,intentId:id}));
+  assert.equal(r.status,'passed');assert.equal(r.evidence.address,to);
+  const outputs=r.events.find(e=>e.step==='psbt-outputs').data.outputs;
+  assert.equal(outputs[0].address,to);assert.equal(outputs[1].change,true);
+ }finally{await f.close();}
+});
+for(const mode of ['protected','vulnerable'])test(`unreadable v2 never signs in ${mode} mode`,async()=>{
+ const f=await fixture(mode,99);try{
+  const id=await f.intent();const r=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1,intentId:id}));
+  assert.equal(r.status,'failed');
+  assert.equal(r.events.find(e=>e.step==='psbt-check').data.outcome,'error');
+  const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
+  assert.equal(calls.includes('walletprocesspsbt'),false);assert.equal(calls.includes('sendrawtransaction'),false);
+ }finally{await f.close();}
+});

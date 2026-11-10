@@ -9,7 +9,7 @@ $labRoot = Join-Path $PSScriptRoot 'lab-data'
 $daemon = Join-Path $BitcoinBin 'bitcoind.exe'
 $cli = Join-Path $BitcoinBin 'bitcoin-cli.exe'
 $nodes = @(
-    @{ Name = 'A'; Rpc = 19443; P2p = 19444 },
+    @{ Name = 'A'; Rpc = 19743; P2p = 19444 },
     @{ Name = 'B'; Rpc = 19543; P2p = 19544 },
     @{ Name = 'C'; Rpc = 19643; P2p = 19644 }
 )

@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 process.env.LAB_TEST_DATA = `run-${Date.now()}`;
-const { dataRoot, nodes, ports, p2p, rpc, guard, waitFor, mine, sync, fundNode, zeroNodeBalance } = await import('./bitcoin.mjs');
+const { dataRoot, nodes, ports, p2p, rpc, guard, waitFor, mine, sync, fundNode, zeroNodeBalance, receivingAddress } = await import('./bitcoin.mjs');
+const { saveIntent } = await import('./intent.mjs');
 const { scenarios, bootstrap, runScenario } = await import('./experiments.mjs');
 const children = [];
 const report = [];
@@ -44,7 +45,7 @@ try {
     console.log(`PASS ${scenario.id} (${record.elapsedMs}ms)`);
   }
   const apiProcess = spawn(process.execPath, [path.join(import.meta.dirname, 'index.mjs')], {
-    env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: '18000' }, windowsHide: true, stdio: 'ignore'
+    env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: '18000', LAB_SEND_MODE: 'protected' }, windowsHide: true, stdio: 'ignore'
   });
   children.push(apiProcess);
   const base = 'http://127.0.0.1:18000';
@@ -62,9 +63,9 @@ try {
   assert.equal((await request('A', { action: 'experiment', scenario: 'block' })).status, 403);
   assert.equal((await request('A', { action: 'reset', resetConfirm: '초기화' })).status, 403);
   assert.equal((await request('A', { action: 'zero', node: 'A' })).status, 403);
-  assert.equal((await request('A', { action: 'mine', node: 'A', count: 1 })).status, 403);
+  assert.equal((await request('A', { action: 'mine', node: 'A', count: 1 })).status, 400);
   assert.equal((await request('A', { action: 'send', node: 'B', to: 'C', amount: 1 })).status, 403);
-  assert.equal((await request('admin', { action: 'mine', node: 'A', count: 999999 })).status, 400);
+  assert.equal((await request('admin', { action: 'mine', node: 'A', count: 1 })).status, 400);
   assert.equal((await request('admin', { action: 'experiment', scenario: 'signature', confirm: '' })).status, 400);
   const job = await request('admin', { action: 'experiment', scenario: 'signature' });
   assert.equal(job.status, 202);
@@ -82,7 +83,9 @@ try {
   for (const [role, from, to, amount] of [['A', 'A', 'B', 0.5], ['B', 'B', 'C', 0.25], ['admin', 'C', 'B', 0.1]]) {
     const before = Object.fromEntries(await Promise.all(nodes.map(async n => [n, await rpc(n, 'getbalance', [], true)])));
     const height = await rpc(from, 'getblockcount');
-    const response = await request(role, { action: 'send', node: from, to, amount });
+    const destination = await receivingAddress(to);
+    const intentId = await saveIntent({node:from,address:destination,amount});
+    const response = await request(role, { action: 'send', node: from, to:destination, amount, intentId });
     assert.equal(response.status, 202);
     const { id: transferId } = await response.json();
     let record;
@@ -112,7 +115,9 @@ try {
     console.log(`PASS automatic confirmation and exact balance changes: ${role}, ${from} -> ${to}`);
   }
   const heightBeforeFailure = await rpc('B', 'getblockcount');
-  const insufficient = await request('B', { action: 'send', node: 'B', to: 'A', amount: 10 });
+  const destinationA = await receivingAddress('A');
+  const insufficientId = await saveIntent({node:'B',address:destinationA,amount:10});
+  const insufficient = await request('B', { action: 'send', node: 'B', to: destinationA, amount: 10, intentId: insufficientId });
   assert.equal(insufficient.status, 202);
   const { id: failedId } = await insufficient.json();
   await waitFor(async () => {
