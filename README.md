@@ -1,27 +1,80 @@
-## 1. Bitcoin 노드 실행
+## HTTP 송금 요청 변조 및 서명 전 검증 비교 실습
 
-```powershell
+### 1. 실습 목적
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass `
-  -File .\lab.ps1 Start
-```
+사용자가 A에서 B로 송금을 요청하는 상황에서, mitmproxy를 통해
+HTTP 요청의 수신 주소를 C로 변경한다.
 
-## 2. 대시보드 실행
+서명 전 검증 적용 여부에 따라 송금 결과를 비교하여,
+전자서명과 사용자 송금 의도 검증의 역할을 구분한다.
 
-새 PowerShell 창에서
+### 2. 실습 환경
 
-```powershell
+- Bitcoin Core regtest 노드 A·B·C
+- Node.js 백엔드 및 React Native Web 대시보드
+- mitmproxy 역방향 프록시
+- Windows PowerShell
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass `
-  -File .\dashboard.ps1 Start `
-  -BindAddress 0.0.0.0
-```
+| 구성 요소 | 주소 또는 포트 |
+|---|---|
+| 송금 서버 직접 접속 | http://127.0.0.1:8000 |
+| 프록시 경유 송금 사이트 | http://127.0.0.1:18080 |
+| mitmweb 관리 화면 | 127.0.0.1:8081 |
+| A 노드 RPC | 19743 |
+| B 노드 RPC | 19543 |
+| C 노드 RPC | 19643 |
 
-## 3. 접속 주소
+### 3. 추가·수정한 기능
 
-```text
-현재 PC: http://127.0.0.1:8000
-다른 기기: http://192.168.0.10:8000
-접속 키: .local/access.json 파일 확인
-```
+기존 팀의 Bitcoin Core·PSBT 송금 환경을 기반으로,
+생성형 AI의 도움을 받아 다음 기능을 추가·수정하고 실습하였다.
+
+- HTTP 요청 관찰 및 수신 주소 자동 변조
+  - observe: 송금 요청을 변경하지 않고 관찰
+  - attack: A의 송금 요청에서 수신 주소를 C로 변경
+- 서명 전 검증 비교 모드
+  - protected: 원래 송금 의도와 불일치하면 차단
+  - vulnerable: 불일치를 기록하지만 차단하지 않는 실습용 모드
+- 결과 상세 화면
+  - 원래 수신 주소와 서버가 받은 수신 주소 비교
+  - 의도 검사 및 PSBT 출력 검사 결과 표시
+  - 송금 완료 시 실제 수신 주소, TXID, 확인 수 및 잔액 변화 표시
+- PSBT v0·v2 출력 형식 호환 처리
+- 결과 창을 닫을 때 null 기록을 참조하던 화면 오류 수정
+
+### 4. 실습 과정
+
+1. 정상 A → B 송금 요청을 mitmproxy에서 관찰하였다.
+2. attack 모드에서 HTTP 요청의 수신 주소를 B에서 C로 변경하였다.
+3. protected 모드에서 요청과 원래 의도의 불일치로 차단되는 것을 확인하였다.
+4. vulnerable 모드에서 동일한 변조 요청으로 A → C, 1 BTC 송금 완료가 표시되는 것을 확인하였다.
+
+실험마다 로컬 터미널에서 새로운 A → B 송금 의도를 생성하였다.
+웹 화면에서도 수신자는 B로 선택하고, 프록시에서 C로 변경되도록 구성하였다.
+
+### 5. 실습 결과
+
+| 조건 | 원래 수신자 | 서버가 받은 수신자 | 관찰 결과 |
+|---|---|---|---|
+| 정상 요청 관찰 | B | B | HTTP 송금 요청 본문 확인 |
+| 변조 + protected | B | C | 의도 불일치로 차단 |
+| 변조 + vulnerable | B | C | A → C, 1 BTC 송금 완료 표시 |
+
+protected 모드에서는 PSBT 생성 전에 차단되어
+PSBT 출력 검사·서명·거래 전파가 실행되지 않았다.
+
+vulnerable 모드의 실제 거래 출력, TXID, 확인 수 및
+지갑 잔액 증감은 상세 결과를 확인하여 최종 증거로 함께 기록한다.
+
+<img width="1145" height="538" alt="image" src="https://github.com/user-attachments/assets/3c9815c3-dcad-4b76-89a9-a8e9f37c7daf" />
+
+
+### 6. 오류 및 해결
+
+기존 팀의 Bitcoin Core 기반 송금 환경을 확장하여, HTTP 송금 요청 변조와 방어 적용 여부에 따른 결과를 비교하는 기능을 구현하였다.
+- 송금 요청 변조 자동화: mitmproxy와 연동하는 Python 스크립트에서 A의 송금 요청을 선별하고, 수신 주소를 B에서 C로 변경하도록 구성하였다.
+- 검증 비교 모드: 서버 실행 시 vulnerable과 protected를 선택하여, 원래 송금 의도와 다른 요청을 허용하는 경우와 차단하는 경우를 비교하도록 구현하였다.
+- 실험 결과 시각화: 원래 수신 주소, 서버가 받은 주소, 검증 결과, 실제 거래 정보와 지갑 잔액 변화를 표시하도록 결과 화면을 확장하였다.
+- 호환성 및 오류 수정: 결과 창을 닫을 때 발생하는 오류를 수정하였다.
+- 실행 환경 정리: 서버·프록시 실행 스크립트와 포트 설정을 정리하여 실습을 반복할 수 있도록 구성하였다.
 
