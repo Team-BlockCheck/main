@@ -8,6 +8,7 @@ import { root, dataRoot, nodes, snapshot, guard, rpc, connect, sync, mine, fundN
 import { scenarios, runScenario, bootstrap } from './experiments.mjs';
 import { loadIntent, consumeIntent, psbtOutputs as decodeOutputs } from './intent.mjs';
 import { readSendMode, inspectBeforeSigning } from './send-policy.mjs';
+import { preparePostsign, mutatePostsign, verifyPostsign, publicPostsign } from './postsign.mjs';
 
 const sendMode = readSendMode(process.env.LAB_SEND_MODE);
 const host = process.env.LAB_HOST || '127.0.0.1';
@@ -34,6 +35,9 @@ let currentEvents = [];
 const limit = 16384;
 // The login selection belongs to one authenticated browser session, never the server.
 const sessions = new Map();
+const postsignActions = ['postsign-prepare', 'postsign-mutate', 'postsign-verify'];
+const postsignLifetime = 15 * 60 * 1000;
+const postsignSummary = draft => draft ? { ...publicPostsign(draft), expired: Date.now() - new Date(draft.createdAt).getTime() >= postsignLifetime } : null;
 
 function roleFor(req) {
   const token = (req.headers.authorization || '').replace(/^Bearer /, '');
@@ -141,12 +145,13 @@ const server = http.createServer(async (req, res) => {
       const visibleNodes = role === 'admin' ? status : status.filter(n => n.id === role).map(({ id, online, active, balance, error }) => ({ id, online, active, balance, error }));
       send(res, 200, { role, nodes: visibleNodes, recipientAddresses, scenarios, sendMode: requestSendMode, psbtLab,
         busy: busy && (role === 'admin' || busy.role === role) ? busy : busy ? { status: 'running', kind: '다른 사용자의 작업', events: [] } : null,
-        history: role === 'admin' ? history : history.filter(r => r.role === role) }); return;
+        history: role === 'admin' ? history : history.filter(r => r.role === role),
+        postsign: role === 'admin' && session && !psbtLab ? postsignSummary(session.postsign) : null }); return;
     }
     assert(req.method === 'POST' && url.pathname === '/api/actions', '찾을 수 없는 API', 404);
     const input = await body(req);
     assert(input.confirm === 'REGTEST', '실행 확인이 필요합니다.');
-    const adminActions = ['bootstrap', 'experiment', 'recover', 'fund', 'zero', 'reset'];
+    const adminActions = ['bootstrap', 'experiment', 'recover', 'fund', 'zero', 'reset', ...postsignActions];
     if (adminActions.includes(input.action)) assert(role === 'admin', '관리자 권한이 필요합니다.', 403);
     assert([...adminActions, 'send'].includes(input.action), '허용되지 않은 동작');
     if (input.action === 'experiment') assert(scenarios.some(s => s.id === input.scenario), '알 수 없는 시나리오');
@@ -157,9 +162,35 @@ const server = http.createServer(async (req, res) => {
       if (psbtLab) assert(typeof input.intentId === 'string' && /^[a-f0-9]{32}$/.test(input.intentId), '로컬에서 생성한 신뢰된 송금 의도 ID가 필요합니다.');
       assert(typeof input.amount === 'number' && Number.isFinite(input.amount) && input.amount >= 0.00001 && input.amount <= 10, '송금액은 0.00001~10 BTC');
     }
+    let postsignDraft;
+    if (postsignActions.includes(input.action)) {
+      assert(session && !psbtLab, 'PSBT 실습을 체크하지 않고 관리자 계정으로 다시 접속하세요.', 403);
+      if (input.action === 'postsign-prepare') {
+        assert(typeof input.amount === 'number' && Number.isFinite(input.amount) && input.amount >= 0.00001 && input.amount <= 10, '실습 금액은 0.00001~10 BTC입니다.');
+      } else {
+        postsignDraft = session.postsign;
+        assert(postsignDraft && input.experimentId === postsignDraft.id, '현재 접속에서 원본 거래를 먼저 준비하세요.', 409);
+        assert(!postsignSummary(postsignDraft).expired, '준비한 거래의 유효기간이 지났습니다. 원본 거래를 다시 준비하세요.', 409);
+        const requiredStage = input.action === 'postsign-mutate' ? 'prepared' : 'mutated';
+        assert(postsignDraft.stage === requiredStage, input.action === 'postsign-mutate' ? '새 원본 거래를 준비한 뒤 수신 주소를 변경하세요.' : '수신 주소를 변경한 뒤 검증 결과를 비교하세요.', 409);
+      }
+    }
     const job = await launch(input.action === 'experiment' ? input.scenario : input.action, role, async log => {
-      if (input.action === 'reset') return resetLab();
+      if (input.action === 'reset') {
+        const result = await resetLab();
+        for (const connection of sessions.values()) delete connection.postsign;
+        return result;
+      }
       await guard();
+      if (postsignActions.includes(input.action)) {
+        const draft = input.action === 'postsign-prepare' ? await preparePostsign({ amount: input.amount })
+          : input.action === 'postsign-mutate' ? await mutatePostsign(postsignDraft) : await verifyPostsign(postsignDraft);
+        session.postsign = draft;
+        const result = postsignSummary(draft);
+        log('postsign-result', result);
+        assert(input.action !== 'postsign-verify' || draft.outcome === 'signature-rejected', '서명 검증 실패로 인한 거부를 확인하지 못했습니다. 원본 검사 결과와 거부 사유를 확인하고 원본 거래를 다시 준비하세요.', 409);
+        return result;
+      }
       if (input.action === 'bootstrap') return bootstrap(log);
       if (input.action === 'experiment') return runScenario(input.scenario, log);
       if (input.action === 'recover') { await connect(); await sync(); return snapshot(); }

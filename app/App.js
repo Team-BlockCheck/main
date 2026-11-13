@@ -3,8 +3,11 @@ import { View, Text, TextInput, Pressable, ScrollView, Modal, StyleSheet, useWin
 
 const palette = { bg: '#f5f6f7', panel: '#ffffff', border: '#dce0e5', text: '#242a31', muted: '#69727d', green: '#365d85', orange: '#a35531' };
 const names = { bootstrap: '테스트 시작', recover: '연결 복구', fund: '10 BTC 추가', zero: '잔액 초기화', reset: '전체 데이터 초기화', send: '코인 보내기', partition: '네트워크 분리', fork: '블록체인 포크', reorg: '체인 재구성', 'double-spend': '이중 지불', signature: '잘못된 서명 검증', block: '변조 블록 검증', majority: '51% 공격 원리', network: '네트워크 제한 실습' };
+Object.assign(names, { 'postsign-prepare': '원본 거래 준비', 'postsign-mutate': '수신 주소 변경', 'postsign-verify': '검증 결과 비교' });
 const money = value => value == null ? "'초기 설정 필요'" : `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 8 })} BTC`;
+const postsignRecordEvidence = record => record?.evidence || record?.events?.find(event => event.step === 'postsign-result')?.data;
 function historySummary(record) {
+  if (record.kind?.startsWith('postsign-')) { const evidence = postsignRecordEvidence(record); return `서명 후 변조 검증${evidence?.amount != null ? ` / ${money(evidence.amount)}` : ''}`; }
   const transfer = record.evidence || record.events?.find(event => event.step === 'transfer')?.data;
   if (record.kind === 'send' && transfer?.from && transfer?.to && transfer?.amount != null) {
     return `노드 ${transfer.from} → ${transfer.to ? `노드 ${transfer.to}` : transfer.address || '외부 주소'} · ${money(transfer.amount)}`;
@@ -48,6 +51,33 @@ function TransferEvidence({record}) {
     {!!record.error && <Text style={s.body}>{record.error}</Text>}
   </View>;
 }
+function PostsignEvidence({ draft, wide = false }) {
+  if (!draft) return null;
+  const outcome = result => !result ? '검사 전' : result.allowed === true ? '허용' : result.allowed === false ? '거부' : '결과 확인 필요';
+  return <View style={s.section}>
+    <Text style={s.body}>준비한 거래: 노드 A → 노드 B, {money(draft.amount)}</Text>
+    <View style={[s.postsignComparison, !wide && s.column]}>
+      {[['original', '원본 거래', 'B'], ['mutated', '변조 거래', 'C']].map(([key, title, recipient]) => {
+        const transaction = draft[key];
+        const result = draft.results?.[key];
+        return <View key={key} style={[s.postsignTransaction, !wide && { flex: 0, width: '100%' }]}>
+          <Text style={s.subheading}>{title}</Text>
+          {transaction ? <>
+            <Text style={s.body}>수신: 노드 {recipient} / {money(transaction.amount ?? draft.amount)}</Text>
+            <Text selectable style={s.mono}>{transaction.address}</Text>
+            {!!transaction.txid && <Text selectable style={s.mono}>TXID: {transaction.txid}</Text>}
+          </> : <Text style={s.caption}>수신 주소 변경 후 표시됩니다.</Text>}
+          <Text style={s.body}>검증: {outcome(result)}</Text>
+          {!!result?.['reject-reason'] && <>
+            <Text style={s.label}>거부 사유</Text><Text selectable style={s.mono}>{result['reject-reason']}</Text>
+          </>}
+        </View>;
+      })}
+    </View>
+    {!!draft.mutated && <Text style={s.body}>기존 서명 보존: {draft.signaturesPreserved === true ? '확인' : draft.signaturesPreserved === false ? '보존되지 않음' : '미확인'}</Text>}
+    {draft.stage === 'verified' && <Text accessibilityRole="status" style={s.body}>{draft.outcome === 'signature-rejected' ? '원본은 허용되고 수신 주소를 바꾼 거래는 기존 서명 검증에 실패하여 거부되었습니다.' : '서명에 의한 거부를 확인하지 못했습니다. 각 거래의 검사 결과와 거부 사유를 확인하세요.'}</Text>}
+  </View>;
+}
 export default function App() {
   const wide = useWindowDimensions().width > 900;
   const endpoint = Platform.OS === 'web' ? '' : 'http://192.168.0.10:8000';
@@ -66,6 +96,10 @@ export default function App() {
   const [error, setError] = useState('');
   const [detail, setDetail] = useState(null);
   const [sending, setSending] = useState(false);
+  const [postsignAmount, setPostsignAmount] = useState('1');
+  const [postsignSending, setPostsignSending] = useState('');
+  const [postsignError, setPostsignError] = useState('');
+  const [postsignJob, setPostsignJob] = useState(null);
   const pageScroll = useRef(null);
   const sessionToken = useRef('');
   const refreshing = useRef(null);
@@ -106,6 +140,13 @@ export default function App() {
   }
   useEffect(() => { if (!connected) return; const epoch = auth.current; const timer = setInterval(() => { if (auth.current === epoch) refresh(); }, 3000); return () => clearInterval(timer); }, [connected, key, endpoint]);
   useEffect(() => { pageScroll.current?.scrollTo({ y: 0, animated: false }); }, [connected, tab]);
+  useEffect(() => {
+    if (!postsignJob) return;
+    const record = state?.history?.find(item => item.id === postsignJob.id);
+    if (!record || record.status === 'running') return;
+    if (record.status === 'failed') setPostsignError(record.error || '실험 작업을 완료하지 못했습니다.');
+    setPostsignJob(null);
+  }, [state, postsignJob]);
   async function execute() {
     const epoch = auth.current;
     setSending(true);
@@ -127,9 +168,28 @@ export default function App() {
     } catch (e) { if (auth.current === epoch) setError(e.message); }
     finally { if (auth.current === epoch) setSending(false); }
   }
+  async function runPostsign(action) {
+    if (!admin || psbtEnabled || busy) return;
+    const epoch = auth.current;
+    setPostsignSending(action);
+    setPostsignError('');
+    setError('');
+    try {
+      if (action !== 'postsign-prepare' && !state?.postsign?.id) throw new Error('원본 거래를 먼저 준비하세요.');
+      if (action !== 'postsign-prepare' && state.postsign.expired) throw new Error('실험이 만료되었습니다. 원본 거래를 다시 준비하세요.');
+      if (action === 'postsign-mutate' && state.postsign.stage !== 'prepared') throw new Error('원본 거래를 준비한 뒤 수신 주소를 변경하세요.');
+      if (action === 'postsign-verify' && state.postsign.stage !== 'mutated') throw new Error('수신 주소를 변경한 뒤 검증 결과를 비교하세요.');
+      const job = await api('actions', { action, ...(action === 'postsign-prepare' ? { amount: Number(postsignAmount) } : { experimentId: state.postsign.id }), confirm: 'REGTEST' });
+      if (auth.current !== epoch) return;
+      setPostsignJob({ id: job.id, action });
+      await refresh();
+    } catch (e) {
+      if (auth.current === epoch) { setPostsignError(e.message); await refresh(); }
+    } finally { if (auth.current === epoch) setPostsignSending(''); }
+  }
   const admin = state?.role === 'admin';
   const psbtEnabled = state?.psbtLab ?? psbtLab;
-  const busy = !!state?.busy || sending;
+  const busy = !!state?.busy || sending || !!postsignSending || !!postsignJob;
   const node = state?.nodes.find(n => n.id === selected);
   const ask = (action, extra = {}) => { setError(''); setPending({ action, ...extra }); };
   const ready = state?.nodes.every(n => n.balance != null);
@@ -146,7 +206,7 @@ export default function App() {
       </Pressable>
       <Button title={loggingIn ? '접속 중…' : '접속하기'} onPress={login} disabled={!key.trim() || loggingIn} />
     </View> : <>
-      <View style={s.nav}><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.navContent}>{(admin ? [['overview', '대시보드'], ['node', '코인 보내기'], ['admin', '관리자'], ['history', '거래내역 확인']] : [['node', '송금하기'], ['history', '거래내역']]).map(([id, title]) => <Pressable accessibilityRole="tab" accessibilityState={{ selected: tab === id }} key={id} onPress={() => setTab(id)} style={[s.navItem, tab === id && s.navActive]}><Text style={[s.navText, { color: tab === id ? palette.green : palette.muted }]}>{title}</Text></Pressable>)}<View style={s.navLogout}><Button title="로그아웃" secondary onPress={() => { auth.current++; sessionToken.current = ''; setSending(false); setConnected(false); setKey(''); setPsbtLab(false); setIntentId(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); }} /></View></ScrollView></View>
+      <View style={s.nav}><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.navContent}>{(admin ? [['overview', '대시보드'], ['node', '코인 보내기'], ['admin', '관리자'], ['history', '거래내역 확인']] : [['node', '송금하기'], ['history', '거래내역']]).map(([id, title]) => <Pressable accessibilityRole="tab" accessibilityState={{ selected: tab === id }} key={id} onPress={() => setTab(id)} style={[s.navItem, tab === id && s.navActive]}><Text style={[s.navText, { color: tab === id ? palette.green : palette.muted }]}>{title}</Text></Pressable>)}<View style={s.navLogout}><Button title="로그아웃" secondary onPress={() => { auth.current++; sessionToken.current = ''; setSending(false); setPostsignSending(''); setPostsignJob(null); setPostsignAmount('1'); setPostsignError(''); setConnected(false); setKey(''); setPsbtLab(false); setIntentId(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); }} /></View></ScrollView></View>
       <View style={s.screen}>
         <View style={s.screenHeading}>
           <Text style={s.heading}>{pageTitle}</Text>
@@ -175,12 +235,33 @@ export default function App() {
           <Button title={sending ? '송금 요청 중…' : '송금하기'} disabled={busy || !node?.online || node?.balance == null || !to || !state?.recipientAddresses?.[to] || (psbtEnabled && !/^[a-f0-9]{32}$/.test(intentId.trim())) || to === selected || !(Number(amount) >= 0.00001 && Number(amount) <= 10)} onPress={sendTransfer} />
         </View>
       </>}
-      {tab === 'admin' && <View style={[s.card, s.stackCard]}><View style={s.row}>{['A','B','C'].map(n => <Button key={n} title={`노드 ${n}`} secondary={fundTarget !== n} onPress={() => setFundTarget(current => current === n ? '' : n)} />)}</View><View style={s.row}><Button title="10 BTC 추가" disabled={busy || !fundTarget} onPress={() => ask('fund', { node: fundTarget })} /><Button title="잔액 몰수" danger disabled={busy || !fundTarget} onPress={() => ask('zero', { node: fundTarget })} /></View></View>}
+      {tab === 'admin' && <>
+        <View style={[s.card, s.stackCard]}><View style={s.row}>{['A','B','C'].map(n => <Button key={n} title={`노드 ${n}`} secondary={fundTarget !== n} onPress={() => setFundTarget(current => current === n ? '' : n)} />)}</View><View style={s.row}><Button title="10 BTC 추가" disabled={busy || !fundTarget} onPress={() => ask('fund', { node: fundTarget })} /><Button title="잔액 몰수" danger disabled={busy || !fundTarget} onPress={() => ask('zero', { node: fundTarget })} /></View></View>
+        {admin && !psbtEnabled && <View style={[s.card, s.stackCard]}>
+          <Text style={s.subheading}>서명 후 변조 검증</Text>
+          <Text style={s.body}>노드 A가 노드 B로 보내는 거래에 서명한 뒤 수신 주소만 노드 C로 바꿉니다. 기존 서명으로 거래가 허용되는지 비교합니다.</Text>
+          <Text style={s.caption}>검사만 수행하며 실제 송금과 블록 생성은 하지 않습니다.</Text>
+          <Text style={s.label}>실험 금액 (BTC)</Text>
+          <Field accessibilityLabel="서명 후 변조 검증 금액" keyboardType="decimal-pad" value={postsignAmount} onChangeText={setPostsignAmount} editable={!busy} />
+          {!ready && <Text style={s.caption}>대시보드에서 지갑을 준비하고 관리자에서 A에 실습용 코인을 추가하세요.</Text>}
+          <View style={s.row}>
+            <Button title="원본 거래 준비" disabled={busy || !ready || !(Number(postsignAmount) >= 0.00001 && Number(postsignAmount) <= 10)} onPress={() => runPostsign('postsign-prepare')} />
+            <Button title="수신 주소 변경" secondary disabled={busy || state.postsign?.expired || state.postsign?.stage !== 'prepared'} onPress={() => runPostsign('postsign-mutate')} />
+            <Button title="검증 결과 비교" secondary disabled={busy || state.postsign?.expired || state.postsign?.stage !== 'mutated'} onPress={() => runPostsign('postsign-verify')} />
+          </View>
+          {!!(postsignSending || postsignJob) && <Text accessibilityRole="status" style={s.caption}>{names[postsignSending || postsignJob.action]} 진행 중</Text>}
+          {!!postsignError && <Text accessibilityRole="alert" style={{ color: palette.orange }}>{postsignError}</Text>}
+          {state.postsign ? <>
+            <Text style={s.caption}>현재 단계: {state.postsign.expired ? '실험 만료. 원본 거래를 다시 준비하세요.' : ({ prepared: '원본 준비 완료', mutated: '수신 주소 변경 완료', verified: '검증 비교 완료' }[state.postsign.stage] || '상태 확인 중')}</Text>
+            <PostsignEvidence draft={state.postsign} wide={wide} />
+          </> : <Text style={s.caption}>원본 거래 준비부터 차례대로 진행하세요. 실험이 만료되면 원본을 다시 준비하세요.</Text>}
+        </View>}
+      </>}
       {tab === 'experiments' && <><Text style={s.body}>처음에는 네트워크 분리부터 하나씩 진행하세요. 완료 후 결과 확인에서 검증 증거를 볼 수 있습니다.</Text>{!ready && <View style={s.note}><Text style={s.body}>먼저 실습 준비에서 지갑과 코인을 준비하세요.</Text></View>}<View style={s.table}>{state.scenarios.map((scenario,i) => <View key={scenario.id} style={[s.experimentRow, !wide && s.column]}><Text style={s.listNumber}>{i+1}.</Text><View style={{ flex: 1, gap: 8 }}><View style={s.row}><Text style={s.subheading}>{scenario.title}</Text><Tag warning={scenario.level.includes('상')}>난이도 {scenario.level}</Tag></View><Text style={s.body}>{scenario.detail}</Text></View><Button title="실험하기" secondary disabled={busy || !ready} onPress={() => ask('experiment', { scenario: scenario.id })} /></View>)}</View><Text style={s.caption}>포크 실험 후에는 우세 체인으로 다시 연결합니다. 51%는 원리 시연이며 대규모 공격 성능은 측정하지 않습니다.</Text></>}
       {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" key={r.id} onPress={() => setDetail(r)} style={s.historyRow}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View><Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')} · {historySummary(r)}</Text><Text style={s.body}>{r.error || (r.kind === 'send' ? (r.status === 'passed' ? '송금 완료' : '송금 실패') : (r.status === 'passed' ? '처리 완료' : '처리 실패'))}</Text></Pressable>)}</View>}
         </View>
       </View>
-      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View><TransferEvidence record={detail} /><Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></ScrollView></View></View></Modal>
+      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View><TransferEvidence record={detail} />{detail?.kind?.startsWith('postsign-') && <><Text style={s.subheading}>서명 후 변조 검증</Text><Text style={s.caption}>검사만 수행하며 실제 송금과 블록 생성은 하지 않습니다.</Text><PostsignEvidence draft={postsignRecordEvidence(detail)} />{!!detail.error && <Text style={{ color: palette.orange }}>{detail.error}</Text>}</>}<Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></ScrollView></View></View></Modal>
     </>}
     <Modal visible={!!pending} transparent animationType="fade" onRequestClose={() => { if (!sending) setPending(null); }}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card} keyboardShouldPersistTaps="handled"><Text style={s.heading}>{pendingTitle}</Text><Text style={s.body}>{pendingText}</Text>{!!error && <Text accessibilityRole="alert" style={{ color: palette.orange }}>{error}</Text>}<View style={s.row}><Button title={sending ? '요청 중…' : pending?.action === 'reset' ? '삭제하고 초기화' : '확인'} danger={pending?.action === 'reset'} onPress={execute} disabled={sending} /><Button title="취소" secondary onPress={() => setPending(null)} disabled={sending} /></View></ScrollView></View></View></Modal>
     {!!error && !pending && <View accessibilityRole="alert" style={s.banner}><Text style={{ color: palette.orange }}>{error}</Text></View>}
@@ -202,5 +283,6 @@ const s = StyleSheet.create({
   button: { backgroundColor: palette.green, paddingVertical: 12, paddingHorizontal: 17, borderRadius: 4, alignItems: 'center', justifyContent: 'center', minHeight: 44 }, buttonText: { color: '#fff', fontWeight: '500', fontSize: 14 }, secondary: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#cfd5dd' }, danger: { backgroundColor: '#a33f3f' },
   nav: { borderBottomWidth: 1, borderColor: palette.border }, navContent: { flexGrow: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }, navLogout: { marginLeft: 'auto', paddingLeft: 14, paddingBottom: 4 }, navItem: { paddingHorizontal: 14, height: 48, justifyContent: 'center', flexShrink: 0, borderBottomWidth: 2, borderBottomColor: 'transparent' }, navText: { fontSize: 14, fontWeight: '600', lineHeight: 20 }, navActive: { borderBottomColor: palette.green },
   row: { flexDirection: 'row', gap: 14, flexWrap: 'wrap', alignItems: 'center' }, actionRow: { flexDirection: 'row', gap: 14, alignItems: 'center' }, column: { flexDirection: 'column', alignItems: 'stretch', width: '100%' }, spread: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }, section: { gap: 8, marginTop: 4 }, banner: { padding: 18, backgroundColor: '#fffaf0', borderColor: '#e6d8b3', borderWidth: 1, borderRadius: 4, gap: 8 }, footer: { borderTopWidth: 1, borderColor: palette.border, paddingTop: 24, flexDirection: 'row', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 },
+  postsignComparison: { flexDirection: 'row', alignItems: 'stretch', gap: 14, width: '100%' }, postsignTransaction: { flex: 1, minWidth: 0, padding: 14, gap: 8, borderWidth: 1, borderColor: palette.border, borderRadius: 4, backgroundColor: '#fafbfc' },
   table: { backgroundColor: '#fff', borderWidth: 1, borderColor: palette.border, borderRadius: 5, overflow: 'hidden' }, tableHeading: { paddingHorizontal: 22, paddingVertical: 14, flexDirection: 'row', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, backgroundColor: '#fafbfc' }, nodeRow: { borderTopWidth: 1, borderColor: '#e9ebee', paddingHorizontal: 22, paddingVertical: 20, flexDirection: 'row', alignItems: 'center', gap: 16, flexWrap: 'wrap' }, nodeValues: { flex: 1, flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', flexWrap: 'wrap', gap: 22 }, balanceSmall: { color: palette.text, fontSize: 14, fontWeight: '500', minWidth: 140, textAlign: 'right', fontVariant: ['tabular-nums'] }, tableFoot: { borderTopWidth: 1, borderColor: '#e9ebee', padding: 18 }, note: { backgroundColor: '#f2f4f7', borderLeftWidth: 2, borderColor: '#9cabbc', padding: 15 }, experimentRow: { padding: 22, borderTopWidth: 1, borderColor: '#e9ebee', flexDirection: 'row', gap: 20, alignItems: 'center' }, listNumber: { color: '#929ca7', fontSize: 13, width: 22 }, historyRow: { borderTopWidth: 1, borderColor: '#e9ebee', padding: 22, gap: 8 }
 });

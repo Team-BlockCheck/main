@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 
-async function fixture(mode, version=0) {
+async function fixture(mode, version=0, postsignCase='normal') {
   const root = await mkdtemp(path.join(tmpdir(),'blockcheck-http-'));
   for (const name of ['index.mjs','intent.mjs','send-policy.mjs']) {
     await writeFile(path.join(root,name),await readFile(new URL(name,import.meta.url)));
@@ -39,6 +39,25 @@ export async function rpc(n,method,params) {
 }
 `);
   await writeFile(path.join(root,'experiments.mjs'), "export const scenarios=[];export const bootstrap=async()=>({});export const runScenario=async()=>({});");
+  // Fake staged experiment: API/session checks only, not signature validation.
+  await writeFile(path.join(root,'postsign.mjs'), `
+import {writeFile} from 'node:fs/promises';
+import {randomBytes} from 'node:crypto';
+const calls=[]; const mode=${JSON.stringify(postsignCase)};
+async function record(step){calls.push(step);await writeFile(${JSON.stringify(root)}+'/postsign-calls.json',JSON.stringify(calls));}
+export const publicPostsign=draft=>draft;
+export async function preparePostsign({amount}){
+ await record('prepare');
+ if(mode==='prepare-error')throw new Error('원본 거래 준비 실패');
+ return {id:randomBytes(16).toString('hex'),createdAt:new Date(Date.now()-(mode==='expired'?16*60*1000:0)).toISOString(),stage:'prepared',from:'A',to:'B',replacement:'C',amount,original:{hex:'0011',txid:'normal-txid',address:'bcrt1qB'},mutated:null,broadcast:false};
+}
+export async function mutatePostsign(draft){await record('mutate');return {...draft,stage:'mutated',mutated:{hex:'0022',txid:'changed-txid',address:'bcrt1qC'},signaturesPreserved:true};}
+export async function verifyPostsign(draft){
+ await record('verify');
+ const results=mode==='inconclusive'?{original:{allowed:false,'reject-reason':'missing-inputs'},mutated:{allowed:false,'reject-reason':'missing-inputs'}}:{original:{allowed:true},mutated:{allowed:false,'reject-reason':'mandatory-script-verify-flag-failed'}};
+ return {...draft,stage:'verified',results,outcome:mode==='inconclusive'?'inconclusive':'signature-rejected'};
+}
+`);
   const child = spawn(process.execPath,[path.join(root,'index.mjs')],{
     env:{...process.env,LAB_TEST_DATA:'',LAB_SEND_MODE:mode,LAB_HOST:'127.0.0.1',LAB_PORT:'0',LAB_ORIGINS:'http://127.0.0.1:18080'},stdio:['ignore','pipe','pipe']
   });
@@ -88,6 +107,69 @@ export async function rpc(n,method,params) {
   const close=async()=>{child.kill();await new Promise(r=>child.exitCode!==null?r():child.once('exit',r));await rm(root,{recursive:true,force:true});};
   return {root,request,session,preflight,intent,finish,close};
 }
+
+test('post-sign lab requires an ordinary admin session and cannot be enabled by body flags',async()=>{
+ const f=await fixture('protected');try{
+  const ordinary=await f.session(false);const protectedSession=await f.session(true);const nodeSession=await f.session(false,'A');
+  for(const [role,token] of [['admin',undefined],['admin',protectedSession],['A',nodeSession]]){
+   assert.equal((await f.request({action:'postsign-prepare',amount:1,psbtLab:false},role,undefined,token)).status,403);
+  }
+  for(const amount of [undefined,'1',0,11])assert.equal((await f.request({action:'postsign-prepare',amount},'admin',undefined,ordinary)).status,400);
+  await assert.rejects(readFile(path.join(f.root,'postsign-calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('post-sign stages stay session-scoped, sequential and independent of transfers',async()=>{
+ const f=await fixture('protected');try{
+  const token=await f.session(false);const other=await f.session(false);
+  const request=payload=>f.request(payload,'admin',undefined,token);
+  const state=async session=>(await f.request(null,'admin',undefined,session)).json();
+  assert.equal((await request({action:'postsign-verify',experimentId:'none'})).status,409);
+  const prepared=await f.finish(await request({action:'postsign-prepare',amount:1}));
+  assert.equal(prepared.status,'passed');assert.equal(prepared.evidence.stage,'prepared');
+  const id=prepared.evidence.id;
+  assert.equal((await state(token)).postsign.id,id);
+  assert.equal((await state(other)).postsign,null);
+  assert.equal((await f.request({action:'postsign-mutate',experimentId:id},'admin',undefined,other)).status,409);
+  assert.equal((await request({action:'postsign-mutate',experimentId:'wrong'})).status,409);
+  assert.equal((await request({action:'postsign-verify',experimentId:id})).status,409);
+  const mutated=await f.finish(await request({action:'postsign-mutate',experimentId:id}));
+  assert.equal(mutated.status,'passed');assert.equal(mutated.evidence.stage,'mutated');
+  assert.equal((await request({action:'postsign-mutate',experimentId:id})).status,409);
+  const verified=await f.finish(await request({action:'postsign-verify',experimentId:id}));
+  assert.equal(verified.status,'passed');assert.equal(verified.evidence.outcome,'signature-rejected');
+  assert.equal(verified.evidence.broadcast,false);
+  assert.equal((await state(token)).postsign.stage,'verified');
+  assert.equal((await request({action:'postsign-verify',experimentId:id})).status,409);
+  assert.deepEqual(JSON.parse(await readFile(path.join(f.root,'postsign-calls.json'),'utf8')),['prepare','mutate','verify']);
+  await assert.rejects(readFile(path.join(f.root,'mined.json')),{code:'ENOENT'});
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('expired post-sign draft requires preparing a new original transaction',async()=>{
+ const f=await fixture('protected',0,'expired');try{
+  const token=await f.session(false);
+  const prepared=await f.finish(await f.request({action:'postsign-prepare',amount:1},'admin',undefined,token));
+  assert.equal(prepared.evidence.expired,true);
+  assert.equal((await f.request({action:'postsign-mutate',experimentId:prepared.evidence.id},'admin',undefined,token)).status,409);
+  assert.deepEqual(JSON.parse(await readFile(path.join(f.root,'postsign-calls.json'),'utf8')),['prepare']);
+ }finally{await f.close();}
+});
+
+test('non-signature post-sign failures keep full evidence and are not successful experiments',async()=>{
+ const f=await fixture('protected',0,'inconclusive');try{
+  const token=await f.session(false);const request=payload=>f.request(payload,'admin',undefined,token);
+  const prepared=await f.finish(await request({action:'postsign-prepare',amount:1}));
+  const experimentId=prepared.evidence.id;
+  await f.finish(await request({action:'postsign-mutate',experimentId}));
+  const verified=await f.finish(await request({action:'postsign-verify',experimentId}));
+  assert.equal(verified.status,'failed');
+  assert.equal(verified.events.find(e=>e.step==='postsign-result').data.outcome,'inconclusive');
+  const state=await(await f.request(null,'admin',undefined,token)).json();
+  assert.equal(state.postsign.stage,'verified');assert.equal(state.postsign.results.original['reject-reason'],'missing-inputs');
+ }finally{await f.close();}
+});
 
 test('authenticated login stores independent checkbox selections and permits the session header',async()=>{
  const f=await fixture('vulnerable');try{

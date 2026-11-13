@@ -5,6 +5,7 @@
     "server": "node server/index.mjs",
     "test": "node --test server/*.test.mjs",
     "test:integration": "node server/integration.mjs",
+    "test:postsign": "node server/postsign.integration.mjs",
     "web": "npm --prefix app run web",
     "build": "npm --prefix app run build"
   }
