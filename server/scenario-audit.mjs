@@ -95,6 +95,36 @@ async function sampleMempools() {
   })();
   return { async end() { done = true; await worker; return samples; } };
 }
+function assertBalanceEvidence(evidence, before, after) {
+  assert(Array.isArray(evidence.balances), 'Persisted balance evidence is missing');
+  assert.deepEqual(evidence.balances.map(entry => entry.node).sort(), [...nodes].sort());
+  for (const node of nodes) {
+    const entry = evidence.balances.find(balance => balance.node === node);
+    const initial = before.find(state => state.id === node).balance;
+    const final = after.find(state => state.id === node).balance;
+    assert([entry.before, entry.after, entry.delta, initial, final].every(Number.isFinite), `${node}: missing numeric balance evidence`);
+    assert.equal(Math.round(entry.before * 1e8), Math.round(initial * 1e8), `${node}: saved initial balance`);
+    assert.equal(Math.round(entry.after * 1e8), Math.round(final * 1e8), `${node}: saved final balance`);
+    assert.equal(Math.round(entry.delta * 1e8), Math.round((final - initial) * 1e8), `${node}: saved balance delta`);
+  }
+}
+function assertBlockedEvidence(job, before) {
+  const evidence = job.evidence;
+  assert(evidence, 'Rejected send must retain evidence');
+  assert.equal(evidence.signingAttempted, false);
+  assert.equal(evidence.signed, false);
+  assert.equal(evidence.broadcastAttempted, false);
+  assert.equal(evidence.submitted, false);
+  assert.equal(evidence.blockedBeforeSigning, true);
+  assert.equal(evidence.actualTransaction, null);
+  assert.equal(evidence.mempoolObservation, null);
+  assert.equal(evidence.blockVerified, false);
+  assert.equal(evidence.balanceUnchanged, true);
+  assertBalanceEvidence(evidence, before, before);
+  const steps = job.events.map(event => event.step);
+  assert(steps.includes('balances-before') && steps.includes('balances-after'));
+  assert(steps.indexOf('balances-before') < steps.indexOf('balances-after'));
+}
 async function completedTransfer(id, { token, route = 'direct', requestedAddress, actualRecipient, amount = 0.1, intentId }) {
   const before = await chainState();
   const sampler = await sampleMempools();
@@ -110,6 +140,40 @@ async function completedTransfer(id, { token, route = 'direct', requestedAddress
   const after = await chainState();
   assert(decoded.vout.some(o => o.scriptPubKey.address === addresses[actualRecipient] && Math.round(o.value * 1e8) === Math.round(amount * 1e8)));
   assert.equal(receipt.address, addresses[actualRecipient]);
+  assert.equal(receipt.signingAttempted, true);
+  assert.equal(receipt.signed, true);
+  assert.equal(receipt.broadcastAttempted, true);
+  assert.equal(receipt.submitted, true);
+  assert.equal(receipt.blockedBeforeSigning, false);
+  assert.equal(receipt.blockVerified, true);
+  assert.equal(receipt.actualTransaction.source, 'confirmed-transaction');
+  assert.equal(receipt.actualTransaction.txid, decoded.txid);
+  assert.equal(receipt.actualTransaction.address, addresses[actualRecipient]);
+  assert.equal(Math.round(receipt.actualTransaction.amount * 1e8), Math.round(amount * 1e8));
+  assert.deepEqual(
+    receipt.actualTransaction.outputs.map(output => ({ index: output.index, address: output.address, satoshis: Math.round(output.amount * 1e8) })),
+    decoded.vout.map(output => ({ index: output.n, address: output.scriptPubKey.address, satoshis: Math.round(output.value * 1e8) })),
+    'Saved actual outputs must match independently decoded confirmed transaction',
+  );
+  const observation = receipt.mempoolObservation;
+  assert.equal(observation.txid, decoded.txid);
+  assert.equal(observation.complete, true);
+  assert.equal(observation.timedOut, false);
+  assert(observation.requiredNodes.includes('A') && observation.requiredNodes.includes(actualRecipient));
+  const steps = job.events.map(event => event.step);
+  for (const [earlier, later] of [['signed', 'transfer'], ['transfer', 'mempool-observed'], ['mempool-observed', 'blocks'], ['blocks', 'confirmed'], ['confirmed', 'balances-after']]) {
+    assert(steps.indexOf(earlier) >= 0 && steps.indexOf(earlier) < steps.indexOf(later), `${earlier} must be recorded before ${later}`);
+  }
+  const minedAt = job.events.find(event => event.step === 'blocks').at;
+  assert(Number.isFinite(Date.parse(observation.observedAt)), 'Missing mempool observation timestamp');
+  assert(Date.parse(observation.observedAt) <= Date.parse(minedAt), 'Saved mempool observation must precede mining');
+  assert.deepEqual(observation.nodes.map(entry => entry.node).sort(), [...nodes].sort());
+  for (const node of ['A', actualRecipient]) {
+    const seen = observation.nodes.find(entry => entry.node === node);
+    assert.equal(seen?.seen, true, `${node}: missing saved pre-mining observation`);
+    assert(Number.isFinite(Date.parse(seen.firstSeenAt)), `${node}: missing first-seen timestamp`);
+    assert(Date.parse(seen.firstSeenAt) <= Date.parse(minedAt), `${node}: observation must precede mining`);
+  }
   assert.equal(sent.blockhash, receipt.block); assert.equal(received.blockhash, receipt.block);
   assert(block.tx.includes(receipt.txid));
   assert(sent.confirmations >= 1 && received.confirmations >= 1);
@@ -119,10 +183,14 @@ async function completedTransfer(id, { token, route = 'direct', requestedAddress
     const expected = old.balance + (node === 'A' ? -amount + sent.fee : node === actualRecipient ? amount : 0);
     assert.equal(Math.round(current.balance * 1e8), Math.round(expected * 1e8));
   }
+  assertBalanceEvidence(receipt, before, after);
+  assert.equal(receipt.balanceUnchanged, false);
   const saw = Object.fromEntries(nodes.map(node => [node, samples.some(s => s.nodes[node].includes(receipt.txid))]));
+  assert.equal(saw.A, true, 'Independent RPC sampler did not observe sender mempool');
+  assert.equal(saw[actualRecipient], true, 'Independent RPC sampler did not observe recipient mempool');
   const evidence = { id, route, amount, requestedAddress, actualRecipient, job: safeJson(job), rpc: { txid: decoded.txid, outputs: decoded.vout, signaturesPresent: decoded.vin.every(v => v.txinwitness?.length === 2), block: receipt.block, blockContainsTransaction: true, senderConfirmations: sent.confirmations, receiverConfirmations: received.confirmations, fee: -sent.fee }, before, after, preMineMempoolObserved: saw, mempoolSampleCount: samples.length };
   transfers.push(evidence);
-  record(id, [1, 2, 6, 7], 'pass', { route, actualRecipient, txid: receipt.txid, block: receipt.block, confirmations: sent.confirmations, balancesMatch: true, preMineMempoolObserved: saw });
+  record(id, [1, 2, 6, 7], 'pass', { route, actualRecipient, txid: receipt.txid, block: receipt.block, confirmations: sent.confirmations, balancesMatch: true, savedActualOutputsMatch: true, blockMembershipVerified: receipt.blockVerified, savedMempoolObservation: observation, preMineMempoolObserved: saw });
   return evidence;
 }
 async function refusedTransfer(id, token, intentId, to, amount, route = 'direct') {
@@ -132,7 +200,8 @@ async function refusedTransfer(id, token, intentId, to, amount, route = 'direct'
   assert(job.events.some(e => e.step === 'intent-check' && e.data.matched === false));
   assert(!job.events.some(e => ['signed', 'transfer', 'blocks'].includes(e.step)));
   assert.deepEqual(await chainState(), before);
-  record(id, [5, 6, 7], 'pass', { route, job, noSignedOrBroadcastEvents: true, balancesAndChainsUnchanged: true, psbtCheckRan: job.events.some(e => e.step === 'psbt-check') });
+  assertBlockedEvidence(job, before);
+  record(id, [5, 6, 7], 'pass', { route, job, noSignedOrBroadcastEvents: true, balancesAndChainsUnchanged: true, savedBeforeAfterBalancesVerified: true, psbtCheckRan: job.events.some(e => e.step === 'psbt-check') });
 }
 async function startProxy(mode, topology = 'reverse', sessionAttack = false) {
   if (!mitmdump) throw new Error('No official portable mitmdump configured');
@@ -191,7 +260,7 @@ try {
   await mkdir(dataRoot, { recursive: true });
   report.source.head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   report.source.workingTreeDirty = !!execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim();
-  report.source.hashes = Object.fromEntries(await Promise.all(['server/index.mjs', 'server/intent.mjs', 'server/postsign.mjs', 'attack.py', 'app/App.js'].map(async file => [file, createHash('sha256').update(await readFile(path.join(root, file))).digest('hex')])));
+  report.source.hashes = Object.fromEntries(await Promise.all(['server/index.mjs', 'server/transfer-evidence.mjs', 'server/intent.mjs', 'server/postsign.mjs', 'attack.py', 'app/App.js'].map(async file => [file, createHash('sha256').update(await readFile(path.join(root, file))).digest('hex')])));
   report.environment.node = process.version;
   await access(executable);
   if (mitmdump) {
@@ -237,7 +306,8 @@ try {
   const beforeReplay = await chainState();
   const replay = await finish(await request('actions', { action: 'send', node: 'A', to: addresses.B, amount: 0.1, intentId: normalIntent, confirm: 'REGTEST' }, { token: protectedSession }));
   assert.equal(replay.status, 'failed'); assert(!replay.events.some(e => e.step === 'signed')); assert.deepEqual(await chainState(), beforeReplay);
-  record('trusted-intent-replay-blocked', 5, 'pass', { job: replay, balancesUnchanged: true });
+  assertBlockedEvidence(replay, beforeReplay);
+  record('trusted-intent-replay-blocked', [5, 7], 'pass', { job: replay, balancesUnchanged: true, savedBeforeAfterBalancesVerified: true });
   await actualPsbtChecks();
   if (mitmdump) {
     await startProxy('observe');

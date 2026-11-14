@@ -6,9 +6,9 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 
-async function fixture(mode, version=0, postsignCase='normal') {
+async function fixture(mode, version=0, postsignCase='normal', evidenceCase={}) {
   const root = await mkdtemp(path.join(tmpdir(),'blockcheck-http-'));
-  for (const name of ['index.mjs','intent.mjs','send-policy.mjs']) {
+  for (const name of ['index.mjs','intent.mjs','send-policy.mjs','transfer-evidence.mjs']) {
     await writeFile(path.join(root,name),await readFile(new URL(name,import.meta.url)));
   }
   await writeFile(path.join(root,'bitcoin.mjs'), `
@@ -19,22 +19,41 @@ export const nodes = ['A','B','C'];
 export const guard = async()=>{};
 export const connect = async()=>{};
 export const sync = async()=>{};
-export const mine = async(node,count)=>{await writeFile(root+'/mined.json',JSON.stringify({node,count}));return ['test-block'];};
+export const mine = async(node,count)=>{
+ await record('mine');
+ if(!mined){
+  balances[sender]=Number((balances[sender]-actualAmount()-0.00001).toFixed(8));
+  const payee=nodes.find(id=>actualAddress()==='bcrt1q'+id);
+  if(payee)balances[payee]=Number((balances[payee]+actualAmount()).toFixed(8));
+ }
+ mined=true;await writeFile(root+'/mined.json',JSON.stringify({node,count}));return ['test-block'];
+};
 export const fundNode = async()=>({});
 export const zeroNodeBalance = async()=>({});
 export const address = async n=>'bcrt1q'+n;
 export const receivingAddress = address;
-export const snapshot = async()=>nodes.map(id=>({id,online:true,balance:10}));
-let recipient; const calls=[];
+const evidenceCase = ${JSON.stringify(evidenceCase)};
+const actualAddress = () => evidenceCase.actualAddress || recipient;
+const actualAmount = () => evidenceCase.actualAmount ?? amount;
+const balances=Object.fromEntries(nodes.map(id=>[id,10]));
+export const snapshot = async()=>nodes.map(id=>({id,online:true,balance:balances[id]}));
+let recipient, amount=1, sender='A', mined=false; const calls=[]; let writes=Promise.resolve();
+async function record(method){
+ calls.push(method); const content=JSON.stringify(calls);
+ writes=writes.then(()=>writeFile(root+'/calls.json',content)); await writes;
+}
 export async function rpc(n,method,params) {
- calls.push(method); await writeFile(root+'/calls.json',JSON.stringify(calls));
+ await record(method);
  if(method==='validateaddress')return {isvalid:true,iswitness:true};
- if(method==='walletcreatefundedpsbt'){recipient=Object.keys(params[1][0])[0];return {psbt:'unsigned',changepos:${version === 2 ? 1 : -1},fee:0.00001};}
+ if(method==='walletcreatefundedpsbt'){sender=n;recipient=Object.keys(params[1][0])[0];amount=params[1][0][recipient];return {psbt:'unsigned',changepos:${version === 2 ? 1 : -1},fee:0.00001};}
  if(method==='decodepsbt')return ${version == 2 ? "{psbt_version:2,output_count:2,outputs:[{amount:1,script:{address:recipient,hex:'0014abcd'}},{amount:0.5,script:{address:'bcrt1qchange',hex:'0014defa'},bip32_derivs:[]}]}" : version == 99 ? "{psbt_version:2,output_count:1,outputs:[{amount:1,script:'0014abcd'}]}" : "{tx:{vout:[{value:1,scriptPubKey:{address:recipient}}]}}"};
- if(method==='walletprocesspsbt')return {complete:true,psbt:'signed'};
+ if(method==='walletprocesspsbt')return {complete:!evidenceCase.signingIncomplete,psbt:'signed'};
  if(method==='finalizepsbt')return {complete:true,hex:'0011'};
- if(method==='sendrawtransaction')return 'test-txid';
- if(method==='gettransaction')return {confirmations:1,fee:-0.00001};
+ if(method==='decoderawtransaction')return {txid:'test-txid',vin:[],vout:[{n:0,value:actualAmount(),scriptPubKey:{address:actualAddress()}}${version === 2 ? ",{n:1,value:0.5,scriptPubKey:{address:'bcrt1qchange'}}" : ''}]};
+ if(method==='sendrawtransaction'){mined=false;if(evidenceCase.submissionError)throw new Error('RPC response lost');return 'test-txid';}
+ if(method==='getrawmempool')return mined?[]:['test-txid'];
+ if(method==='gettransaction')return {txid:'test-txid',hex:'0011',blockhash:'test-block',confirmations:1,fee:-0.00001};
+ if(method==='getblock')return {hash:'test-block',height:1,tx:evidenceCase.blockMissing?[]:['test-txid']};
  throw new Error('Unexpected fixture call '+method);
 }
 `);
@@ -199,14 +218,123 @@ test('ordinary session sends without an intent ID, confirms, and leaves trusted 
   assert.equal(record.evidence.address,'bcrt1qC');assert.equal(record.evidence.mode,'standard');
   assert.equal(record.evidence.psbtLab,false);assert.equal(record.evidence.intendedAddress,null);
   assert.equal(record.evidence.intentMatched,null);assert.equal(record.evidence.psbtMatched,null);
+  assert.equal(record.evidence.signed,true);assert.equal(record.evidence.submitted,true);
+  assert.equal(record.evidence.signingAttempted,true);assert.equal(record.evidence.broadcastAttempted,true);
+  assert.equal(record.evidence.blockedBeforeSigning,false);assert.equal(record.evidence.blockVerified,true);
+  assert.equal(record.evidence.actualTransaction.source,'confirmed-transaction');
+  assert.equal(record.evidence.actualTransaction.txid,'test-txid');
+  assert.equal(record.evidence.actualTransaction.address,'bcrt1qC');
+  assert.equal(record.evidence.actualTransaction.amount,1);
+  assert(record.evidence.actualTransaction.outputs.some(output=>output.address==='bcrt1qC'&&output.amount===1));
+  assert.equal(record.evidence.mempoolObservation.complete,true);
+  assert.equal(record.evidence.mempoolObservation.timedOut,false);
+  for(const node of ['A','C']){
+   assert(record.evidence.mempoolObservation.requiredNodes.includes(node));
+   const observed=record.evidence.mempoolObservation.nodes.find(item=>item.node===node);
+   assert.equal(observed.seen,true);assert.equal(typeof observed.firstSeenAt,'string');
+  }
+  assert.equal(record.evidence.balanceUnchanged,false);
+  assert.deepEqual(record.evidence.balances.map(({node,before,after,delta})=>({node,before,after,delta})),[
+   {node:'A',before:10,after:8.99999,delta:-1.00001},
+   {node:'B',before:10,after:10,delta:0},
+   {node:'C',before:10,after:11,delta:1},
+  ]);
   assert.equal(record.events.find(e=>e.step==='transfer-plan').data.intended,null);
   assert.equal(record.events.some(e=>['intent-check','psbt-check','psbt-verified'].includes(e.step)),false);
   assert.equal(record.events.find(e=>e.step==='confirmed').data.confirmations,1);
   const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
-  for(const method of ['walletcreatefundedpsbt','decodepsbt','walletprocesspsbt','finalizepsbt','sendrawtransaction','gettransaction'])assert(calls.includes(method));
+  for(const method of ['walletcreatefundedpsbt','decodepsbt','walletprocesspsbt','finalizepsbt','decoderawtransaction','sendrawtransaction','getrawmempool','gettransaction','getblock'])assert(calls.includes(method));
+  assert(calls.indexOf('getrawmempool')<calls.indexOf('mine'));
+  assert(calls.indexOf('mine')<calls.indexOf('getblock'));
   assert.deepEqual(JSON.parse(await readFile(path.join(f.root,'mined.json'),'utf8')),{node:'A',count:1});
   const original=JSON.parse(await readFile(path.join(f.root,'.local/trusted-intents',id+'.json'),'utf8'));
   assert.equal(original.address,'bcrt1qB');
+ }finally{await f.close();}
+});
+
+test('finalized transaction evidence comes from decoded outputs and a request mismatch stops before broadcast',async()=>{
+ const f=await fixture('protected',0,'normal',{actualAddress:'bcrt1qC',actualAmount:0.75});try{
+  const token=await f.session(false,'A');
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1},'A',undefined,token));
+  assert.equal(record.status,'failed');
+  assert.equal(record.evidence.requestAddress,'bcrt1qB');
+  assert.equal(record.evidence.actualTransaction.source,'finalized-transaction');
+  assert.equal(record.evidence.actualTransaction.address,'bcrt1qC');
+  assert.equal(record.evidence.actualTransaction.amount,0.75);
+  assert.equal(record.evidence.signed,true);assert.equal(record.evidence.submitted,false);
+  assert.equal(record.evidence.blockedBeforeSigning,false);
+  assert.equal(record.evidence.failureStage,'signed-transaction');
+  assert.equal(record.evidence.blockVerified,false);
+  assert.equal(record.evidence.balanceUnchanged,true);
+  assert.equal(record.evidence.mempoolObservation,null);
+  const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
+  assert(calls.includes('decoderawtransaction'));
+  for(const method of ['sendrawtransaction','getrawmempool','getblock','mine'])assert.equal(calls.includes(method),false);
+  assert(record.events.some(event=>event.step==='balances-before'));
+  assert(record.events.some(event=>event.step==='balances-after'));
+  await assert.rejects(readFile(path.join(f.root,'mined.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('a mined block without the transaction cannot produce a verified confirmation',async()=>{
+ const f=await fixture('protected',0,'normal',{blockMissing:true});try{
+  const token=await f.session(false,'A');
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1},'A',undefined,token));
+  assert.equal(record.status,'failed');
+  assert.equal(record.evidence.signed,true);assert.equal(record.evidence.submitted,true);
+  assert.equal(record.evidence.blockVerified,false);
+  assert.equal(record.evidence.blockedBeforeSigning,false);
+  assert.equal(record.evidence.txid,'test-txid');
+  assert.equal(record.evidence.actualTransaction.address,'bcrt1qB');
+  assert.equal(record.evidence.actualTransaction.amount,1);
+  assert.equal(record.events.some(event=>event.step==='confirmed'),false);
+  assert(record.events.some(event=>event.step==='balances-after'));
+  assert.equal(record.evidence.balances.length,3);
+  const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
+  assert(calls.includes('sendrawtransaction'));assert(calls.includes('getblock'));
+ }finally{await f.close();}
+});
+
+test('an incomplete signing attempt is not presented as a pre-signing refusal',async()=>{
+ const f=await fixture('protected',0,'normal',{signingIncomplete:true});try{
+  const token=await f.session(false,'A');
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1},'A',undefined,token));
+  assert.equal(record.status,'failed');
+  assert.equal(record.evidence.signingAttempted,true);
+  assert.equal(record.evidence.signed,false);
+  assert.equal(record.evidence.blockedBeforeSigning,false);
+  assert.equal(record.evidence.broadcastAttempted,false);
+  assert.equal(record.evidence.submitted,false);
+  assert.equal(record.evidence.actualTransaction,null);
+  assert.equal(record.evidence.failureStage,'sign');
+  assert.equal(record.evidence.balanceUnchanged,true);
+  const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
+  assert(calls.includes('walletprocesspsbt'));
+  for(const method of ['finalizepsbt','decoderawtransaction','sendrawtransaction','mine'])assert.equal(calls.includes(method),false);
+  await assert.rejects(readFile(path.join(f.root,'mined.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('a lost submission response preserves the transaction ID and warns against resending',async()=>{
+ const f=await fixture('protected',0,'normal',{submissionError:true});try{
+  const token=await f.session(false,'A');
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1},'A',undefined,token));
+  assert.equal(record.status,'failed');
+  assert.equal(record.evidence.signingAttempted,true);assert.equal(record.evidence.signed,true);
+  assert.equal(record.evidence.broadcastAttempted,true);assert.equal(record.evidence.submitted,false);
+  assert.equal(record.evidence.blockedBeforeSigning,false);
+  assert.equal(record.evidence.failureStage,'broadcast');
+  assert.equal(record.evidence.txid,'test-txid');
+  assert.equal(record.evidence.actualTransaction.txid,'test-txid');
+  assert.equal(record.evidence.actualTransaction.address,'bcrt1qB');
+  assert.equal(record.evidence.blockVerified,false);
+  assert.match(record.error,/중복\s*송금/);
+  const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
+  assert(calls.includes('sendrawtransaction'));
+  for(const method of ['getrawmempool','getblock','mine'])assert.equal(calls.includes(method),false);
+  assert.equal(record.events.some(event=>event.step==='transfer'),false);
+  assert(record.events.some(event=>event.step==='balances-after'));
+  await assert.rejects(readFile(path.join(f.root,'mined.json')),{code:'ENOENT'});
  }finally{await f.close();}
 });
 
@@ -279,6 +407,18 @@ test('protected API blocks altered recipient before any PSBT or signing RPC',asy
   assert.equal(record.status,'failed');
   assert(record.events.some(e=>e.step==='intent-check'&&!e.data.matched&&e.data.enforced));
   assert.equal(record.events.some(e=>e.step==='transfer'),false);
+  assert.equal(record.evidence.signed,false);assert.equal(record.evidence.submitted,false);
+  assert.equal(record.evidence.signingAttempted,false);assert.equal(record.evidence.broadcastAttempted,false);
+  assert.equal(record.evidence.blockedBeforeSigning,true);assert.equal(record.evidence.blockVerified,false);
+  assert.equal(record.evidence.actualTransaction,null);assert.equal(record.evidence.mempoolObservation,null);
+  assert.equal(record.evidence.balanceUnchanged,true);
+  assert.deepEqual(record.evidence.balances.map(({node,before,after,delta})=>({node,before,after,delta})),[
+   {node:'A',before:10,after:10,delta:0},
+   {node:'B',before:10,after:10,delta:0},
+   {node:'C',before:10,after:10,delta:0},
+  ]);
+  assert(record.events.some(event=>event.step==='balances-before'));
+  assert(record.events.some(event=>event.step==='balances-after'));
   await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
  }finally{await f.close();}
 });

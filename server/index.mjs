@@ -9,6 +9,7 @@ import { scenarios, runScenario, bootstrap } from './experiments.mjs';
 import { loadIntent, consumeIntent, psbtOutputs as decodeOutputs } from './intent.mjs';
 import { readSendMode, inspectBeforeSigning } from './send-policy.mjs';
 import { preparePostsign, mutatePostsign, verifyPostsign, publicPostsign } from './postsign.mjs';
+import { transactionEvidence, sameOutputs, balanceChanges, observeMempools } from './transfer-evidence.mjs';
 
 const sendMode = readSendMode(process.env.LAB_SEND_MODE);
 const host = process.env.LAB_HOST || '127.0.0.1';
@@ -79,7 +80,7 @@ async function launch(kind, role, task, { clearHistory = false, jobSendMode = se
   // Respond immediately; progress and final evidence are available through /api/state.
   setImmediate(async () => {
     try { record.evidence = await task(log); record.status = 'passed'; }
-    catch (e) { record.status = 'failed'; record.error = e.message; }
+    catch (e) { record.status = 'failed'; record.error = e.message; if (e.evidence) record.evidence = e.evidence; }
     finally {
       record.endedAt = new Date().toISOString();
       if (clearHistory && record.status === 'passed') history = [];
@@ -197,67 +198,104 @@ const server = http.createServer(async (req, res) => {
       if (input.action === 'fund') { await connect(); await sync(); const result = await fundNode(input.node, 10); log('funding', result); return result; }
       if (input.action === 'zero') { await connect(); await sync(); const result = await zeroNodeBalance(input.node); log('balance-reset', result); return result; }
       const dest = input.to;
-      const intent = psbtLab ? await loadIntent(input.intentId) : null;
-      log('transfer-plan', {
-        mode: requestSendMode, psbtLab,
-        intended: intent ? { from: intent.node, address: intent.address, amount: intent.amount } : null,
-        requested: { from: input.node, address: dest, amount: input.amount }
-      });
-      if (psbtLab) inspectBeforeSigning(requestSendMode, 'intent', intent, {node:input.node,to:dest,amount:input.amount}, log);
-      const validation = await rpc(input.node, 'validateaddress', [dest]);
-      assert(validation.isvalid && validation.iswitness, '올바른 Regtest SegWit 주소가 아닙니다.');
-      const recipientAddresses = Object.fromEntries(await Promise.all(nodes.map(async n => [n, await receivingAddress(n)])));
-      const recipientNode = nodes.find(n => recipientAddresses[n] === dest) || null;
-      assert(recipientNode !== input.node, '자기 노드로 송금할 수 없습니다.');
-      // Construct an unsigned PSBT. Bitcoin Core identifies the change output.
-      const funded = await rpc(input.node, 'walletcreatefundedpsbt', [[], [{[dest]:input.amount}], 0, {fee_rate:1, replaceable:false}, true], true);
-      const decoded = await rpc(input.node, 'decodepsbt', [funded.psbt]);
-      const verification = psbtLab ? inspectBeforeSigning(requestSendMode, 'psbt', intent, { decoded, changePosition: funded.changepos }, log) : null;
-      // Ordinary transfers still reject unreadable outputs and invalid change metadata.
-      // They have no locally trusted intent to compare against.
-      const outputs = decodeOutputs(decoded);
-      assert(Number.isInteger(funded.changepos) && funded.changepos >= -1 && funded.changepos < outputs.length && outputs.length <= 2,
-        'PSBT 출력 개수 또는 거스름돈 위치가 올바르지 않습니다.');
-      const psbtOutputs = outputs.map((o, index) => ({
-        address: o.scriptPubKey?.address || null, amount: o.value, change: index === funded.changepos
-      }));
-      log('psbt-outputs', { outputs: psbtOutputs, fee: funded.fee });
-      if (verification?.matched && requestSendMode === 'protected') log('psbt-verified', verification);
-      const balancesBefore = await snapshot();
-      log('balances-before', balancesBefore.map(n => ({node:n.id, balance:n.balance})));
-      // Consume before signing: replaying the same intent must fail.
-      if (psbtLab) await consumeIntent(input.intentId);
-      const signed = await rpc(input.node, 'walletprocesspsbt', [funded.psbt], true);
-      assert(signed.complete, 'PSBT 서명이 완료되지 않았습니다.');
-      const finalized = await rpc(input.node, 'finalizepsbt', [signed.psbt]);
-      assert(finalized.complete && finalized.hex, 'PSBT 최종 거래 생성 실패');
-      log('signed', { mode: requestSendMode, psbtLab, signedRecipient: dest, amount: input.amount });
-      const txid = await rpc(input.node, 'sendrawtransaction', [finalized.hex]);
-      log('transfer', { from: input.node, to: recipientNode, address: dest, amount: input.amount, txid });
+      const evidence = {
+        mode: requestSendMode, psbtLab, from: input.node, requestAddress: dest, requestAmount: input.amount,
+        intendedAddress: null, intendedAmount: null, intentMatched: null, psbtMatched: null,
+        signingAttempted: false, signed: false, broadcastAttempted: false, submitted: false, blockedBeforeSigning: false, failureStage: null,
+        actualTransaction: null, mempoolObservation: null, blockVerified: false, balances: [], balanceUnchanged: null
+      };
+      let balancesBefore = [];
+      let stage = 'intent';
       try {
-        // Mine on the sender, which already has the transaction in its mempool.
-        // Rewards go to the separate miner wallet, never the user's balance.
-        const block = (await mine(input.node, 1)).at(-1);
-        log('blocks', [block]);
-        await sync(block);
-        const sent = await rpc(input.node, 'gettransaction', [txid], true);
-        const received = recipientNode ? await rpc(recipientNode, 'gettransaction', [txid], true) : null;
-        assert(sent.confirmations >= 1 && (!received || received.confirmations >= 1), '거래의 블록 확정을 확인하지 못했습니다.');
-        const receipt = { txid, from: input.node, to: recipientNode, address: dest, amount: input.amount,
-          fee: -sent.fee, block, confirmations: sent.confirmations, recipientWalletVerified: !!received };
-        log('confirmed', receipt);
-        const balancesAfter = await snapshot();
-        const balances = nodes.map(node => {
-          const before = balancesBefore.find(n => n.id === node)?.balance;
-          const after = balancesAfter.find(n => n.id === node)?.balance;
-          return {node, before, after, delta: before == null || after == null ? null : Number((after - before).toFixed(8))};
+        // The baseline precedes validation so refused requests retain balances too.
+        balancesBefore = await snapshot();
+        log('balances-before', balancesBefore.map(n => ({node:n.id, balance:n.balance ?? null})));
+        const intent = psbtLab ? await loadIntent(input.intentId) : null;
+        evidence.intendedAddress = intent?.address ?? null;
+        evidence.intendedAmount = intent?.amount ?? null;
+        evidence.intentMatched = intent ? intent.node === input.node && intent.address === dest && Math.round(intent.amount * 1e8) === Math.round(input.amount * 1e8) : null;
+        log('transfer-plan', {
+          mode: requestSendMode, psbtLab,
+          intended: intent ? { from: intent.node, address: intent.address, amount: intent.amount } : null,
+          requested: { from: input.node, address: dest, amount: input.amount }
         });
-        log('balances-after', balances);
-        return { ...receipt, mode: requestSendMode, psbtLab, intendedAddress: intent?.address ?? null,
-          requestAddress: dest, intentMatched: intent ? intent.address === dest : null,
-          psbtMatched: verification?.matched ?? null, balances };
+        if (psbtLab) inspectBeforeSigning(requestSendMode, 'intent', intent, {node:input.node,to:dest,amount:input.amount}, log);
+        stage = 'address-validation';
+        const validation = await rpc(input.node, 'validateaddress', [dest]);
+        assert(validation.isvalid && validation.iswitness, '올바른 Regtest SegWit 주소가 아닙니다.');
+        const recipientAddresses = Object.fromEntries(await Promise.all(nodes.map(async n => [n, await receivingAddress(n)])));
+        const recipientNode = nodes.find(n => recipientAddresses[n] === dest) || null;
+        assert(recipientNode !== input.node, '자기 노드로 송금할 수 없습니다.');
+        stage = 'psbt';
+        const funded = await rpc(input.node, 'walletcreatefundedpsbt', [[], [{[dest]:input.amount}], 0, {fee_rate:1, replaceable:false}, true], true);
+        const decoded = await rpc(input.node, 'decodepsbt', [funded.psbt]);
+        const verification = psbtLab ? inspectBeforeSigning(requestSendMode, 'psbt', intent, { decoded, changePosition: funded.changepos }, log) : null;
+        evidence.psbtMatched = verification?.matched ?? null;
+        const outputs = decodeOutputs(decoded);
+        assert(Number.isInteger(funded.changepos) && funded.changepos >= -1 && funded.changepos < outputs.length && outputs.length <= 2,
+          'PSBT 출력 개수 또는 거스름돈 위치가 올바르지 않습니다.');
+        log('psbt-outputs', { outputs: outputs.map((o, index) => ({ address: o.scriptPubKey.address, amount: o.value, change: index === funded.changepos })), fee: funded.fee });
+        if (verification?.matched && requestSendMode === 'protected') log('psbt-verified', verification);
+        stage = 'sign';
+        if (psbtLab) await consumeIntent(input.intentId);
+        evidence.signingAttempted = true;
+        const signed = await rpc(input.node, 'walletprocesspsbt', [funded.psbt], true);
+        assert(signed.complete, 'PSBT 서명이 완료되지 않았습니다.');
+        evidence.signed = true;
+        const finalized = await rpc(input.node, 'finalizepsbt', [signed.psbt]);
+        assert(finalized.complete && finalized.hex, 'PSBT 최종 거래 생성 실패');
+        stage = 'signed-transaction';
+        const actual = transactionEvidence(await rpc(input.node, 'decoderawtransaction', [finalized.hex]), funded.changepos, 'finalized-transaction');
+        evidence.actualTransaction = actual;
+        Object.assign(evidence, { txid: actual.txid, address: actual.address, amount: actual.amount,
+          to: nodes.find(n => recipientAddresses[n] === actual.address) || null });
+        log('signed', { mode: requestSendMode, psbtLab, signedRecipient: actual.address, amount: actual.amount, txid: actual.txid });
+        assert(actual.address === dest && Math.round(actual.amount * 1e8) === Math.round(input.amount * 1e8),
+          '서명된 거래의 수신 주소 또는 금액이 서버가 받은 요청과 다릅니다. 전송을 중단합니다.');
+        stage = 'broadcast';
+        evidence.broadcastAttempted = true;
+        const txid = await rpc(input.node, 'sendrawtransaction', [finalized.hex]);
+        assert(txid === actual.txid, '노드가 반환한 거래 ID가 서명된 거래와 다릅니다.');
+        evidence.submitted = true;
+        evidence.txid = txid;
+        log('transfer', { from: input.node, to: evidence.to, address: actual.address, amount: actual.amount, txid });
+        stage = 'mempool';
+        evidence.mempoolObservation = await observeMempools(txid, [...new Set([input.node, recipientNode].filter(Boolean))]);
+        log('mempool-observed', evidence.mempoolObservation);
+        stage = 'confirm';
+        // Capture propagation before mining. Rewards still use the miner wallet.
+        const generatedBlock = (await mine(input.node, 1)).at(-1);
+        log('blocks', [generatedBlock]);
+        await sync(generatedBlock);
+        const sent = await rpc(input.node, 'gettransaction', [txid], true);
+        assert(sent.confirmations >= 1 && typeof sent.blockhash === 'string' && sent.hex, '거래의 블록 기록을 확인하지 못했습니다.');
+        const confirmed = transactionEvidence(await rpc(input.node, 'decoderawtransaction', [sent.hex]), funded.changepos, 'confirmed-transaction');
+        assert(confirmed.txid === txid && sameOutputs(confirmed.outputs, actual.outputs), '확정된 거래의 출력이 서명된 거래와 다릅니다.');
+        const block = await rpc(input.node, 'getblock', [sent.blockhash, 1]);
+        assert(block.hash === sent.blockhash && Array.isArray(block.tx) && block.tx.includes(txid), '해당 블록에서 거래 ID를 확인하지 못했습니다.');
+        const received = evidence.to ? await rpc(evidence.to, 'gettransaction', [txid], true) : null;
+        assert(!received || (received.confirmations >= 1 && received.blockhash === sent.blockhash), '수신 지갑에서 같은 블록의 거래를 확인하지 못했습니다.');
+        evidence.actualTransaction = confirmed;
+        evidence.blockVerified = true;
+        const receipt = { txid, from: input.node, to: evidence.to, address: confirmed.address, amount: confirmed.amount,
+          fee: typeof sent.fee === 'number' ? -sent.fee : null, block: sent.blockhash, confirmations: sent.confirmations,
+          recipientWalletVerified: !!received, blockVerified: true };
+        Object.assign(evidence, receipt);
+        log('confirmed', receipt);
+        return evidence;
       } catch (error) {
-        throw new Error(`거래는 전송됐지만 자동 확정을 완료하지 못했습니다. 중복 송금하지 말고 거래내역을 확인하세요. 거래 ID: ${txid}. ${error.message}`);
+        evidence.blockedBeforeSigning = !evidence.signingAttempted;
+        evidence.failureStage = stage;
+        error.evidence = evidence;
+        if (evidence.broadcastAttempted) error.message = `${evidence.submitted ? '거래는 전송됐지만 결과 확인을 완료하지 못했습니다.' : '거래 제출을 시도했지만 수락 여부를 확인하지 못했습니다.'} 중복 송금하지 말고 거래내역을 확인하세요. 거래 ID: ${evidence.txid}. ${error.message}`;
+        throw error;
+      } finally {
+        let after = [];
+        try { after = await snapshot(); } catch (error) { evidence.balanceObservationError = error.message; }
+        evidence.balances = balanceChanges(balancesBefore, after);
+        evidence.balanceUnchanged = evidence.balances.some(row => row.delta !== null && row.delta !== 0) ? false
+          : evidence.balances.every(row => row.delta !== null) ? true : null;
+        log('balances-after', evidence.balances);
       }
     }, { clearHistory: input.action === 'reset', jobSendMode: requestSendMode, psbtLab });
     send(res, 202, job);

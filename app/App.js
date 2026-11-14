@@ -22,32 +22,81 @@ function Field(props) { return <TextInput placeholderTextColor="#8b939d" autoCap
 function TransferEvidence({record}) {
   if (!record || record.kind !== 'send') return null;
   const event = step => record.events?.find(e => e.step === step)?.data;
+  const evidence = record.evidence || {};
   const plan = event('transfer-plan');
   const intent = event('intent-check');
   const psbt = event('psbt-check');
   const receipt = event('confirmed');
-  const balances = event('balances-after');
+  const transfer = event('transfer');
+  const actual = evidence.actualTransaction;
+  const hasActual = ['finalized-transaction', 'confirmed-transaction'].includes(actual?.source);
+  const mempool = evidence.mempoolObservation || event('mempool-observed');
+  const balances = evidence.balances || event('balances-after');
+  const signed = evidence.signed ?? !!event('signed');
+  const submitted = evidence.submitted ?? !!transfer;
+  const signingAttempted = evidence.signingAttempted ?? signed;
+  const broadcastAttempted = evidence.broadcastAttempted ?? submitted;
+  const block = evidence.block || receipt?.block;
+  const confirmations = evidence.confirmations ?? receipt?.confirmations;
+  const txid = actual?.txid || evidence.txid || receipt?.txid || transfer?.txid;
+  const requestAddress = plan?.requested?.address || evidence.requestAddress;
+  const requestAmount = plan?.requested?.amount ?? evidence.requestAmount;
   const psbtLab = record.psbtLab ?? (record.sendMode !== 'standard');
-  const text = c => !c ? '실행 안 됨' : c.outcome === 'error' || c.matched === null || c.reason?.startsWith('PSBT 출력 검증 불가') ? '검증 불가 · 처리 중단' : c.matched ? '일치' : c.enforced ? '불일치 · 차단' : '불일치 · 차단 미적용';
+  const observedMoney = value => typeof value === 'number' && Number.isFinite(value) ? money(value) : '조회 불가';
+  const text = c => !c ? '실행 안 됨' : c.outcome === 'error' || c.matched === null || c.reason?.startsWith('PSBT 출력 검증 불가') ? '검증 불가 / 처리 중단' : c.matched ? '일치' : c.enforced ? '불일치 / 차단' : '불일치 / 차단 미적용';
+  const mempoolStatus = !mempool ? '기록 없음' : mempool.complete ? '필요한 노드에서 관찰됨' : mempool.timedOut ? '관찰 시간 종료 / 노드별 결과 확인' : '노드별 결과 확인';
+  const stages = { intent: '원래 의도 확인', 'address-validation': '주소 확인', psbt: 'PSBT 확인', sign: '서명', 'signed-transaction': '서명된 거래 확인', broadcast: '노드 제출', mempool: '미확정 거래 관찰', confirm: '블록 포함 확인' };
   return <View style={s.section}>
     <Text style={s.heading}>송금 실험 결과</Text>
-    <Text style={s.subheading}>{!psbtLab ? '일반 송금' : record.sendMode === 'vulnerable' ? '검증 미적용 모드' : 'PSBT 검증 실습'} · {record.status === 'passed' ? '작업 완료' : '작업 실패'}</Text>
+    <Text style={s.subheading}>{!psbtLab ? '일반 송금' : record.sendMode === 'vulnerable' ? '검증 미적용 모드' : 'PSBT 검증 실습'} / {record.status === 'passed' ? '작업 완료' : record.status === 'running' ? '진행 중' : '작업 실패'}</Text>
+    <View style={s.section}>
+      <Text style={s.body}>요청 수신: 확인</Text>
+      <Text style={s.body}>전자서명: {signed ? '완료' : signingAttempted ? '완료 여부 미확인' : '실행 안 됨'}</Text>
+      <Text style={s.body}>노드 제출: {submitted ? '수락 확인' : broadcastAttempted ? '수락 여부 미확인' : '실행 안 됨'}</Text>
+      <Text style={s.body}>미확정 거래 관찰: {mempoolStatus}</Text>
+      <Text style={s.body}>블록 포함: {evidence.blockVerified === true ? '거래 포함 확인' : '확인 안 됨'}</Text>
+    </View>
     {plan?.intended && <>
       <Text style={s.label}>원래 수신 주소</Text><Text selectable style={s.mono}>{plan.intended.address}</Text>
+      <Text style={s.body}>원래 송금액: {observedMoney(plan.intended.amount)}</Text>
     </>}
-    {plan?.requested && <>
-      <Text style={s.label}>서버가 받은 수신 주소</Text><Text selectable style={s.mono}>{plan.requested.address}</Text>
+    {requestAddress && <>
+      <Text style={s.label}>서버가 받은 수신 주소</Text><Text selectable style={s.mono}>{requestAddress}</Text>
+      <Text style={s.body}>요청 금액: {observedMoney(requestAmount)}</Text>
     </>}
     {psbtLab && <>
       <Text style={s.body}>원래 의도 검사: {text(intent)}</Text>
       <Text style={s.body}>PSBT 출력 검사: {text(psbt)}</Text>
     </>}
-    {receipt ? <>
-      <Text style={s.label}>실제 거래 수신 주소</Text><Text selectable style={s.mono}>{receipt.address}</Text>
-      <Text style={s.body}>{receipt.amount} BTC · 확인 수 {receipt.confirmations}</Text>
-      <Text selectable style={s.mono}>TXID: {receipt.txid}</Text>
-    </> : <Text style={s.body}>{event('transfer') ? '전파 기록 있음 · 블록 포함 완료는 별도 확인 필요' : '이 작업에는 거래 전파 완료 기록이 없습니다.'}</Text>}
-    {balances?.map(b => <Text key={b.node} style={s.body}>노드 {b.node}: {money(b.before)} → {money(b.after)} · 변화 {b.delta == null ? '미확인' : b.delta + ' BTC'}</Text>)}
+    {hasActual ? <>
+      <Text style={s.label}>{actual.source === 'confirmed-transaction' ? '블록에 기록된 거래의 수신 주소' : '서명된 거래의 수신 주소'}</Text><Text selectable style={s.mono}>{actual.address}</Text>
+      <Text style={s.body}>거래 금액: {observedMoney(actual.amount)}</Text>
+      {actual.outputs?.map(output => <View key={output.index} style={s.section}>
+        <Text style={s.label}>거래 출력 {output.index}: {output.change ? '거스름돈' : '수신'} / {observedMoney(output.amount)}</Text>
+        <Text selectable style={s.mono}>{output.address}</Text>
+      </View>)}
+    </> : receipt ? <>
+      <Text style={s.label}>기존 기록의 수신 주소</Text><Text selectable style={s.mono}>{receipt.address}</Text>
+      <Text style={s.caption}>요청 값 기반의 이전 기록입니다. 실제 거래 출력의 확인 기록은 없습니다.</Text>
+    </> : <Text style={s.body}>실제 거래 출력 기록이 없습니다.</Text>}
+    {!!txid && <Text selectable style={s.mono}>TXID: {txid}</Text>}
+    {mempool?.nodes?.map(node => <View key={node.node} style={s.section}>
+      <Text style={s.body}>노드 {node.node} 미확정 거래: {node.seen === true ? '관찰됨' : node.seen === false ? '관찰되지 않음' : '조회 불가'}</Text>
+      {!!node.firstSeenAt && <Text style={s.caption}>처음 확인: {new Date(node.firstSeenAt).toLocaleString('ko-KR')}</Text>}
+      {!!node.error && <Text style={s.caption}>{node.error}</Text>}
+    </View>)}
+    {!!mempool?.nodes?.some(node => node.seen === false) && <Text style={s.caption}>관찰되지 않은 결과만으로 거래 전달 실패를 판단할 수는 없습니다.</Text>}
+    {!!block && <>
+      <Text style={s.label}>거래가 기록된 블록</Text><Text selectable style={s.mono}>{block}</Text>
+      <Text style={s.body}>확인 수: {confirmations ?? '미확인'}</Text>
+    </>}
+    {evidence.blockedBeforeSigning === true && <Text style={s.body}>서명 전에 차단되어 거래를 제출하지 않았습니다.</Text>}
+    {!!evidence.failureStage && <Text style={s.body}>중단 단계: {stages[evidence.failureStage] || evidence.failureStage}</Text>}
+    {!!balances?.length && <Text style={s.label}>잔액 전후 비교</Text>}
+    {balances?.map(b => <Text key={b.node} style={s.body}>노드 {b.node}: {observedMoney(b.before)} → {observedMoney(b.after)} / 변화 {b.delta == null ? '미확인' : b.delta + ' BTC'}</Text>)}
+    {evidence.balanceUnchanged === true && <Text style={s.body}>확인한 지갑의 잔액 변화가 없습니다.</Text>}
+    {evidence.balanceUnchanged === false && <Text style={s.body}>확인한 지갑의 잔액이 변경되었습니다.</Text>}
+    {evidence.balanceUnchanged === null && <Text style={s.body}>잔액 조회가 완료되지 않아 변화 여부를 확인하지 못했습니다.</Text>}
     {!!record.error && <Text style={s.body}>{record.error}</Text>}
   </View>;
 }
