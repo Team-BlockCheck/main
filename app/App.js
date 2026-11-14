@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, TextInput, Pressable, ScrollView, Modal, StyleSheet, useWindowDimensions, Platform, StatusBar } from 'react-native';
 
 const palette = { bg: '#f5f6f7', panel: '#ffffff', border: '#dce0e5', text: '#242a31', muted: '#69727d', green: '#365d85', orange: '#a35531' };
-const names = { bootstrap: '테스트 시작', recover: '연결 복구', fund: '10 BTC 추가', zero: '잔액 초기화', reset: '전체 데이터 초기화', send: '코인 보내기', partition: '네트워크 분리', fork: '블록체인 포크', reorg: '체인 재구성', 'double-spend': '이중 지불', signature: '잘못된 서명 검증', block: '변조 블록 검증', majority: '51% 공격 원리', network: '네트워크 제한 실습' };
+const names = { 'transport-compare': 'HTTP·HTTPS 통신 보호 비교', bootstrap: '테스트 시작', recover: '연결 복구', fund: '10 BTC 추가', zero: '잔액 초기화', reset: '전체 데이터 초기화', send: '코인 보내기', partition: '네트워크 분리', fork: '블록체인 포크', reorg: '체인 재구성', 'double-spend': '이중 지불', signature: '잘못된 서명 검증', block: '변조 블록 검증', majority: '51% 공격 원리', network: '네트워크 제한 실습' };
 const money = value => value == null ? "'초기 설정 필요'" : `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 8 })} BTC`;
 function historySummary(record) {
   const transfer = record.evidence || record.events?.find(event => event.step === 'transfer')?.data;
@@ -46,6 +46,28 @@ function TransferEvidence({record}) {
     </> : <Text style={s.body}>{event('transfer') ? '전파 기록 있음 · 블록 포함 완료는 별도 확인 필요' : '이 작업에는 거래 전파 완료 기록이 없습니다.'}</Text>}
     {balances?.map(b => <Text key={b.node} style={s.body}>노드 {b.node}: {money(b.before)} → {money(b.after)} · 변화 {b.delta == null ? '미확인' : b.delta + ' BTC'}</Text>)}
     {!!record.error && <Text style={s.body}>{record.error}</Text>}
+  </View>;
+}
+function TransportEvidence({ record }) {
+  if (!record || record.kind !== 'transport-compare') return null;
+  const result = record.evidence || record.events?.find(e => e.step === 'transport-result')?.data;
+  if (!result?.results) return <Text style={s.body}>{record.error || '통신 비교 준비 중'}</Text>;
+  return <View style={s.section}>
+    <Text style={s.heading}>3번 · HTTP/HTTPS 통신 보호 비교</Text>
+    <Text style={s.subheading}>{result.outcome === 'verified' ? '비교 완료 · HTTPS 인증서 검증으로 가로채기 차단' : '일부 비교 미완료 · 아래 오류 확인'}</Text>
+    <Text style={s.body}>검증 주체: Node.js TLS 클라이언트. 정상 서버 인증서만 신뢰하며 OS·브라우저 신뢰 저장소는 변경하지 않습니다.</Text>
+    {result.results.map(item => <View style={s.transportCase} key={item.id}>
+      <Text style={s.subheading}>{item.label}</Text>
+      <Text style={s.body}>결과: {item.outcome === 'verified' ? '확인됨' : '판단 보류'}</Text>
+      <Text style={s.label}>원래 B 수신 주소</Text><Text selectable style={s.mono}>{item.intendedRecipient}</Text>
+      {item.receivedRecipient ? <><Text style={s.label}>서버가 받은 수신 주소</Text><Text selectable style={s.mono}>{item.receivedRecipient}</Text>
+        <Text style={s.body}>주소 변경: {item.altered ? 'B → C 변경됨' : '변경 없음'} · 금액: {item.amount} BTC</Text></> : <Text style={s.body}>서버 응답에 수신 주소 없음</Text>}
+      {item.tlsProtocol && <Text style={s.body}>TLS 연결: {item.tlsProtocol}</Text>}
+      {item.certificateBlocked && <Text style={s.body}>신뢰하지 않는 인증서로 TLS 검증 실패 · 요청 본문 전달 차단</Text>}
+      {!!item.errorCode && <Text selectable style={s.mono}>{item.errorCode}: {item.error}</Text>}
+    </View>)}
+    <Text style={s.body}>{result.meaning}</Text>
+    <Text style={s.caption}>HTTPS도 공격자 CA를 신뢰하면 가로채기가 가능할 수 있습니다. 연결 대상·시각 등 메타데이터까지 숨기는 기능은 아닙니다. 5번 PSBT 실습은 통신 보호와 별도의 거래 내용 검증입니다.</Text>
   </View>;
 }
 export default function App() {
@@ -134,9 +156,9 @@ export default function App() {
   const ask = (action, extra = {}) => { setError(''); setPending({ action, ...extra }); };
   const ready = state?.nodes.every(n => n.balance != null);
   const chooseNode = id => { setSelected(id); setTo(''); setTab('node'); };
-  const pageTitle = { overview: '대시보드', node: '코인 보내기', admin: '관리자', experiments: '보안 실험', history: '거래내역 확인' }[tab];
+  const pageTitle = { overview: '대시보드', node: '코인 보내기', admin: '관리자', experiments: '보안 실험', transport: '3번 · HTTP/HTTPS 통신 보호 비교', history: '거래내역 확인' }[tab];
   const pendingTitle = pending && (pending.action === 'experiment' ? names[pending.scenario] : names[pending.action]);
-  const pendingText = !pending ? '' : pending.action === 'send' ? `노드 ${pending.node}에서 노드 ${pending.to}로 ${pending.amount} BTC를 보냅니다. 수수료가 별도로 필요합니다. 전송 후 서버가 테스트 블록을 자동 생성하여 거래를 확정합니다.` : pending.action === 'fund' ? `노드 ${pending.node}에 10 BTC를 추가합니다.` : pending.action === 'zero' ? `노드 ${pending.node}의 잔액을 0 BTC로 만듭니다.` : pending.action === 'reset' ? 'A·B·C의 블록, 지갑, 잔액, 피어 기록과 전체 거래내역을 삭제합니다.' : pending.action === 'bootstrap' ? '실습용 지갑을 준비합니다.' : pending.action === 'recover' ? '노드를 다시 연결하고 같은 체인으로 동기화합니다.' : state?.scenarios.find(item => item.id === pending.scenario)?.detail;
+  const pendingText = !pending ? '' : pending.action === 'transport-compare' ? '동일한 송금 형식의 요청을 HTTP와 HTTPS로 보내 수신 주소 변조 및 인증서 검증 차이를 비교합니다. 실제 거래는 생성·서명·전파하지 않습니다.' : pending.action === 'send' ? `노드 ${pending.node}에서 노드 ${pending.to}로 ${pending.amount} BTC를 보냅니다. 수수료가 별도로 필요합니다. 전송 후 서버가 테스트 블록을 자동 생성하여 거래를 확정합니다.` : pending.action === 'fund' ? `노드 ${pending.node}에 10 BTC를 추가합니다.` : pending.action === 'zero' ? `노드 ${pending.node}의 잔액을 0 BTC로 만듭니다.` : pending.action === 'reset' ? 'A·B·C의 블록, 지갑, 잔액, 피어 기록과 전체 거래내역을 삭제합니다.' : pending.action === 'bootstrap' ? '실습용 지갑을 준비합니다.' : pending.action === 'recover' ? '노드를 다시 연결하고 같은 체인으로 동기화합니다.' : state?.scenarios.find(item => item.id === pending.scenario)?.detail;
   return <View style={s.root}><StatusBar barStyle="dark-content" /><ScrollView ref={pageScroll} style={s.pageScroll} contentContainerStyle={[s.page, !wide && s.mobilePage]} keyboardShouldPersistTaps="handled">
     {!connected ? <View style={[s.card, { maxWidth: 480, width: '100%', alignSelf: 'center', marginVertical: 24 }]}>
       <Text style={s.label}>접속 키</Text><Field value={key} onChangeText={setKey} editable={!loggingIn} secureTextEntry placeholder="접속 키 입력" />
@@ -146,7 +168,7 @@ export default function App() {
       </Pressable>
       <Button title={loggingIn ? '접속 중…' : '접속하기'} onPress={login} disabled={!key.trim() || loggingIn} />
     </View> : <>
-      <View style={s.nav}><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.navContent}>{(admin ? [['overview', '대시보드'], ['node', '코인 보내기'], ['admin', '관리자'], ['history', '거래내역 확인']] : [['node', '송금하기'], ['history', '거래내역']]).map(([id, title]) => <Pressable accessibilityRole="tab" accessibilityState={{ selected: tab === id }} key={id} onPress={() => setTab(id)} style={[s.navItem, tab === id && s.navActive]}><Text style={[s.navText, { color: tab === id ? palette.green : palette.muted }]}>{title}</Text></Pressable>)}<View style={s.navLogout}><Button title="로그아웃" secondary onPress={() => { auth.current++; sessionToken.current = ''; setSending(false); setConnected(false); setKey(''); setPsbtLab(false); setIntentId(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); }} /></View></ScrollView></View>
+      <View style={s.nav}><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.navContent}>{(admin ? [['overview', '대시보드'], ['node', '코인 보내기'], ['admin', '관리자'], ['transport', 'HTTP/HTTPS 비교'], ['history', '거래내역 확인']] : [['node', '송금하기'], ['history', '거래내역']]).map(([id, title]) => <Pressable accessibilityRole="tab" accessibilityState={{ selected: tab === id }} key={id} onPress={() => setTab(id)} style={[s.navItem, tab === id && s.navActive]}><Text style={[s.navText, { color: tab === id ? palette.green : palette.muted }]}>{title}</Text></Pressable>)}<View style={s.navLogout}><Button title="로그아웃" secondary onPress={() => { auth.current++; sessionToken.current = ''; setSending(false); setConnected(false); setKey(''); setPsbtLab(false); setIntentId(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); }} /></View></ScrollView></View>
       <View style={s.screen}>
         <View style={s.screenHeading}>
           <Text style={s.heading}>{pageTitle}</Text>
@@ -176,17 +198,26 @@ export default function App() {
         </View>
       </>}
       {tab === 'admin' && <View style={[s.card, s.stackCard]}><View style={s.row}>{['A','B','C'].map(n => <Button key={n} title={`노드 ${n}`} secondary={fundTarget !== n} onPress={() => setFundTarget(current => current === n ? '' : n)} />)}</View><View style={s.row}><Button title="10 BTC 추가" disabled={busy || !fundTarget} onPress={() => ask('fund', { node: fundTarget })} /><Button title="잔액 몰수" danger disabled={busy || !fundTarget} onPress={() => ask('zero', { node: fundTarget })} /></View></View>}
+      {tab === 'transport' && admin && <View style={[s.card, s.stackCard]}>
+        <Text style={s.subheading}>통신 보호와 거래 검증을 구분합니다.</Text>
+        <Text style={s.body}>① HTTP 정상 요청 → ② HTTP 프록시 수신 주소 변경 → ③ HTTPS 정상 인증서 연결 → ④ 신뢰하지 않는 프록시 인증서 차단</Text>
+        <Text style={s.caption}>start-transport-lab.ps1과 start-transport-proxy.ps1을 먼저 실행하세요. 처음 실행하면 대시보드에서 테스트 시작으로 B·C 주소를 준비하세요. 자금과 송금 의도 ID는 필요하지 않습니다.</Text>
+        <Text style={s.caption}>이 기능은 Node.js 테스트 클라이언트의 인증서 검증입니다. 대시보드를 HTTP로 열어도 테스트 클라이언트는 별도의 HTTPS 연결을 생성합니다. 브라우저 경고 우회나 OS 인증서 설치는 필요 없습니다.</Text>
+        <Button title="HTTP/HTTPS 비교 실행" disabled={busy || !ready} onPress={() => ask('transport-compare')} />
+        <Button title="거래내역에서 결과 확인" secondary onPress={() => setTab('history')} />
+      </View>}
       {tab === 'experiments' && <><Text style={s.body}>처음에는 네트워크 분리부터 하나씩 진행하세요. 완료 후 결과 확인에서 검증 증거를 볼 수 있습니다.</Text>{!ready && <View style={s.note}><Text style={s.body}>먼저 실습 준비에서 지갑과 코인을 준비하세요.</Text></View>}<View style={s.table}>{state.scenarios.map((scenario,i) => <View key={scenario.id} style={[s.experimentRow, !wide && s.column]}><Text style={s.listNumber}>{i+1}.</Text><View style={{ flex: 1, gap: 8 }}><View style={s.row}><Text style={s.subheading}>{scenario.title}</Text><Tag warning={scenario.level.includes('상')}>난이도 {scenario.level}</Tag></View><Text style={s.body}>{scenario.detail}</Text></View><Button title="실험하기" secondary disabled={busy || !ready} onPress={() => ask('experiment', { scenario: scenario.id })} /></View>)}</View><Text style={s.caption}>포크 실험 후에는 우세 체인으로 다시 연결합니다. 51%는 원리 시연이며 대규모 공격 성능은 측정하지 않습니다.</Text></>}
       {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" key={r.id} onPress={() => setDetail(r)} style={s.historyRow}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View><Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')} · {historySummary(r)}</Text><Text style={s.body}>{r.error || (r.kind === 'send' ? (r.status === 'passed' ? '송금 완료' : '송금 실패') : (r.status === 'passed' ? '처리 완료' : '처리 실패'))}</Text></Pressable>)}</View>}
         </View>
       </View>
-      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View><TransferEvidence record={detail} /><Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></ScrollView></View></View></Modal>
+      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View><TransferEvidence record={detail} /><TransportEvidence record={detail} />{detail?.kind !== 'transport-compare' && <><Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></>}</ScrollView></View></View></Modal>
     </>}
     <Modal visible={!!pending} transparent animationType="fade" onRequestClose={() => { if (!sending) setPending(null); }}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card} keyboardShouldPersistTaps="handled"><Text style={s.heading}>{pendingTitle}</Text><Text style={s.body}>{pendingText}</Text>{!!error && <Text accessibilityRole="alert" style={{ color: palette.orange }}>{error}</Text>}<View style={s.row}><Button title={sending ? '요청 중…' : pending?.action === 'reset' ? '삭제하고 초기화' : '확인'} danger={pending?.action === 'reset'} onPress={execute} disabled={sending} /><Button title="취소" secondary onPress={() => setPending(null)} disabled={sending} /></View></ScrollView></View></View></Modal>
     {!!error && !pending && <View accessibilityRole="alert" style={s.banner}><Text style={{ color: palette.orange }}>{error}</Text></View>}
   </ScrollView></View>;
 }
 const s = StyleSheet.create({
+  transportCase: { padding: 16, borderWidth: 1, borderColor: palette.border, borderRadius: 4, gap: 8, marginVertical: 6 },
   root: { flex: 1, backgroundColor: palette.bg }, pageScroll: { flex: 1, width: '100%', ...(Platform.OS === 'web' ? { scrollbarGutter: 'stable' } : {}) }, page: { paddingHorizontal: 32, paddingVertical: 24, maxWidth: 1180, width: '100%', alignSelf: 'center', alignItems: 'stretch', gap: 24 }, mobilePage: { width: '100%', maxWidth: '100%', alignSelf: 'stretch', paddingHorizontal: 16, paddingVertical: 18 }, mobileCard: { width: '100%', alignSelf: 'stretch', flexBasis: 'auto', flexGrow: 0 }, stackCard: { width: '100%', alignSelf: 'stretch', flexGrow: 0, flexShrink: 1, flexBasis: 'auto' },
   screen: { width: '100%', minWidth: 0, gap: 20 }, screenHeading: { minHeight: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }, screenStatus: { flexShrink: 1, minWidth: 0, textAlign: 'right' }, screenBody: { width: '100%', minWidth: 0, gap: 20 }, emptyHistory: { padding: 22 },
   overlay: { flex: 1, backgroundColor: '#18212d66', alignItems: 'center', justifyContent: 'center', padding: 18 }, dialog: { width: '100%', maxWidth: 640, maxHeight: '85%' },

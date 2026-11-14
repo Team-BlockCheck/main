@@ -1,4 +1,5 @@
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -8,6 +9,8 @@ import { root, dataRoot, nodes, snapshot, guard, rpc, connect, sync, mine, fundN
 import { scenarios, runScenario, bootstrap } from './experiments.mjs';
 import { loadIntent, consumeIntent, psbtOutputs as decodeOutputs } from './intent.mjs';
 import { readSendMode, inspectBeforeSigning } from './send-policy.mjs';
+import { compareTransport } from './transport-lab.mjs';
+const tlsEnabled = process.env.LAB_TLS === '1';
 
 const sendMode = readSendMode(process.env.LAB_SEND_MODE);
 const host = process.env.LAB_HOST || '127.0.0.1';
@@ -92,11 +95,11 @@ function send(res, status, data) {
   res.end(JSON.stringify(data));
 }
 const origins = new Set((process.env.LAB_ORIGINS || '').split(',').filter(Boolean));
-const server = http.createServer(async (req, res) => {
+const handler = async (req, res) => {
   try {
     const origin = req.headers.origin;
     // Same-origin web works without CORS. Explicit allowlist supports Metro / native web preview.
-    const ownOrigin = origin && origin === `http://${req.headers.host}`;
+    const ownOrigin = origin && origin === `${req.socket.encrypted ? 'https' : 'http'}://${req.headers.host}`;
     if (origin && !ownOrigin) {
       assert(origins.has(origin), '허용되지 않은 Origin', 403);
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -133,6 +136,17 @@ const server = http.createServer(async (req, res) => {
       sessions.set(sessionToken, { role, psbtLab: input.psbtLab });
       send(res, 200, { sessionToken, psbtLab: input.psbtLab }); return;
     }
+    if (req.method === 'POST' && url.pathname === '/api/transport-probe') {
+      assert(tlsEnabled, '3번 HTTPS 비교 서버를 먼저 실행하세요.', 400);
+      assert(role === 'admin', '관리자 권한이 필요합니다.', 403);
+      const input = await body(req);
+      assert(input.action === 'send' && input.node === 'A' && input.confirm === 'REGTEST' &&
+        typeof input.to === 'string' && input.to.startsWith('bcrt1') && input.to.length <= 100 && input.amount === 1,
+        '실습용 통신 비교 요청이 올바르지 않습니다.');
+      // Echo only. No wallet operation, signing, mempool change or payment.
+      send(res, 200, {probeOnly:true,received:{node:input.node,to:input.to,amount:input.amount},
+        encrypted:!!req.socket.encrypted,tlsProtocol:req.socket.getProtocol?.() || null}); return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/state') {
       const status = await snapshot();
       const recipientAddresses = Object.fromEntries(await Promise.all(nodes.map(async n => {
@@ -146,7 +160,7 @@ const server = http.createServer(async (req, res) => {
     assert(req.method === 'POST' && url.pathname === '/api/actions', '찾을 수 없는 API', 404);
     const input = await body(req);
     assert(input.confirm === 'REGTEST', '실행 확인이 필요합니다.');
-    const adminActions = ['bootstrap', 'experiment', 'recover', 'fund', 'zero', 'reset'];
+    const adminActions = ['transport-compare', 'bootstrap', 'experiment', 'recover', 'fund', 'zero', 'reset'];
     if (adminActions.includes(input.action)) assert(role === 'admin', '관리자 권한이 필요합니다.', 403);
     assert([...adminActions, 'send'].includes(input.action), '허용되지 않은 동작');
     if (input.action === 'experiment') assert(scenarios.some(s => s.id === input.scenario), '알 수 없는 시나리오');
@@ -160,6 +174,17 @@ const server = http.createServer(async (req, res) => {
     const job = await launch(input.action === 'experiment' ? input.scenario : input.action, role, async log => {
       if (input.action === 'reset') return resetLab();
       await guard();
+      if (input.action === 'transport-compare') {
+        assert(tlsEnabled && secureServer?.listening, 'start-transport-lab.ps1로 서버를 실행하세요.');
+        const proxyPort = Number(process.env.LAB3_PROXY_PORT || 18080);
+        assert(Number.isInteger(proxyPort) && proxyPort > 0 && proxyPort <= 65535, '프록시 포트 오류');
+        const result = await compareTransport({httpPort:server.address().port,httpsPort:secureServer.address().port,
+          proxyPort,ca:await readFile(path.join(local,'tls','server-cert.pem')),token:keys.admin,
+          recipient:await receivingAddress('B'),attacker:await receivingAddress('C')});
+        log('transport-result', result);
+        assert(result.outcome === 'verified', '일부 비교가 미완료입니다. 결과 상세의 오류와 서버·프록시 실행 상태를 확인하세요.');
+        return result;
+      }
       if (input.action === 'bootstrap') return bootstrap(log);
       if (input.action === 'experiment') return runScenario(input.scenario, log);
       if (input.action === 'recover') { await connect(); await sync(); return snapshot(); }
@@ -233,7 +258,16 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     send(res, e.status || 500, { error: e.status ? e.message : '요청 처리 실패. PC의 노드 상태와 서버 로그를 확인하세요.' });
   }
-});
+};
+const server = http.createServer(handler);
+let secureServer;
+if (tlsEnabled) {
+  secureServer = https.createServer({
+    key:await readFile(path.join(local,'tls','server-key.pem')),
+    cert:await readFile(path.join(local,'tls','server-cert.pem')), minVersion:'TLSv1.2'
+  }, handler);
+  secureServer.listen(Number(process.env.LAB_TLS_PORT || 8443), '127.0.0.1', () => console.log(`Lab 3 HTTPS listener: https://localhost:${secureServer.address().port}`));
+}
 const port = Number(process.env.LAB_PORT || 8000);
 server.listen(port, host, () => {
   console.log(`Regtest Lab: http://${host}:${server.address().port}`);

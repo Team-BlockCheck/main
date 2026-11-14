@@ -3,7 +3,7 @@
 - [⓪ 접속 방법](#access)
 - [① 비트코인 거래 과정 이해](#lab-1)
 - [② 중간자 요청 변조의 영향 분석](#lab-2)
-- [③ 통신 보호와 거래 검증 비교](#lab-3) (미구현)
+- [③ 통신 보호와 거래 검증 비교](#lab-3)
 - [④ 요청과 거래 상태 추적](#lab-4)
 - [⑤ PSBT 기반 서명 전 검증](#lab-5)
 - [⑥ 서명 전과 서명 후 변조 결과 비교](#lab-6) (미구현)
@@ -148,16 +148,96 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 <a id="lab-3"></a>
 ## ③ 통신 보호와 거래 검증 비교
 
-### 구현된 부분
+### 목적과 범위
 
-- HTTP 요청의 수신 주소와 금액 관찰: [4번 실습](#lab-4)
-- 서명 전 요청 대조 및 PSBT 출력 검증: [5번 실습](#lab-5)
+같은 송금 형식의 요청을 HTTP와 HTTPS로 전달해, 주소·금액 관찰과 수신 주소 변조 가능성 및 인증서 검증의 효과를 비교한다. 기존 [4번 요청 관찰](#lab-4), [5번 송금 의도 및 PSBT 출력 검증](#lab-5)과 연결하여 통신 보호와 거래 내용 검증의 역할을 구분한다.
 
-### 보완할 부분
+이번 기능은 **Node.js 테스트 클라이언트의 TLS 인증서 검증**을 수행한다. 대시보드는 결과를 표시하는 화면이며, HTTP로 열어도 내부 테스트 클라이언트는 별도의 HTTPS 연결을 만든다. OS·브라우저 인증서 저장소와 전체 프록시 설정을 변경하지 않는다.
 
-- HTTPS 서버와 인증서 설정
-- 신뢰하지 않는 인증서를 이용한 가로채기의 차단 여부 확인
-- HTTP와 HTTPS의 정보 노출 및 변조 가능성 비교
+**비교용 `/api/transport-probe` 요청은 데이터를 받았다고 응답할 뿐 실제 거래를 생성·서명·전파하지 않는다.** 표시되는 1 BTC는 비교용 요청 데이터이다. 실제 비트코인 송금과 PSBT 검증은 기존 1·2·5번에서 확인한다.
+
+### 구현 내용
+
+- HTTP 8000 / HTTPS 8443 서버를 같은 API 처리기에 연결한다.
+- 개발용 localhost 인증서·개인키를 `.local/tls`에 생성한다. 외부 인증서 발급이나 별도 보안키 구매는 필요 없다.
+- 테스트 클라이언트는 정상 서버 인증서만 신뢰하며 `rejectUnauthorized: true`로 연결한다.
+- regular 프록시가 HTTP 비교 요청의 수신 주소를 B에서 C로 바꾼다.
+- HTTPS 가로채기에서는 프록시의 별도 CA가 발급한 인증서를 신뢰하지 않아 TLS 검증이 실패하는지 확인한다.
+- 프록시→정상 HTTPS 서버 연결은 서버 인증서를 신뢰하도록 설정한다. 상류 인증서 검증을 끄지 않으며, 상류 연결 실패를 클라이언트의 공격 차단으로 오인하지 않는다.
+- 서버·프록시 연결 오류나 정상 HTTPS 실패는 방어 성공으로 표시하지 않는다.
+
+### 준비 및 실행
+
+기존 HTTP 서버와 다른 실습 프록시가 실행 중이면 해당 창에서 `Ctrl+C`로 종료한다. 같은 포트를 사용하는 다른 폴더의 노드도 기존 폴더에서 정상 종료한 후 이 작업 폴더의 노드를 실행한다.
+
+의존성·웹 빌드가 없는 새 clone이면 프로젝트 폴더에서 한 줄씩 실행한다.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\dashboard.ps1 Install
+npm.cmd --prefix app run build -- --clear
+powershell -NoProfile -ExecutionPolicy Bypass -File .\lab.ps1 Setup
+powershell -NoProfile -ExecutionPolicy Bypass -File .\lab.ps1 Start
+```
+
+인증서를 한 번 생성한다. Git for Windows에 포함된 OpenSSL 경로도 자동으로 검색한다.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-https.ps1
+```
+
+OpenSSL을 못 찾으면 설치 위치에 맞춰 전체 경로를 전달한다. 다음 경로는 기본 설치 예시다.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-https.ps1 -OpenSSL "C:\Program Files\Git\usr\bin\openssl.exe"
+```
+
+창 1 — 비교 서버:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-transport-lab.ps1
+```
+
+http://127.0.0.1:8000 에서 관리자 키로 로그인한다. 키는 기존과 동일하게 `.local/access.json`에서 확인한다.
+
+```powershell
+(Get-Content .\.local\access.json -Raw | ConvertFrom-Json).admin
+```
+
+지갑을 처음 실행한다면 대시보드의 `테스트 시작`으로 B·C 수신 주소를 준비한다. **자금 추가·송금 의도 ID·PSBT 실습 체크는 필요 없다.**
+
+창 2 — 프로젝트 폴더에서 3번 전용 프록시:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-transport-proxy.ps1
+```
+
+mitmweb을 못 찾으면 `-Mitmweb`에 실제 실행 파일 경로를 전달한다. 기존 `start-mitm.ps1`은 reverse 프록시용이므로 이번 3번에는 사용하지 않는다. 둘 다 18080을 사용하므로 동시에 실행하지 않는다.
+
+대시보드의 **HTTP/HTTPS 비교 → HTTP/HTTPS 비교 실행 → 확인**을 누르고, 완료 후 **거래내역 확인 → HTTP·HTTPS 통신 보호 비교** 기록을 연다. 대시보드는 8000으로 접속하며, 테스트 클라이언트가 18080 프록시를 명시적으로 사용한다.
+
+mitmweb에서는 `~m POST & ~u /api/transport-probe`로 필터링해 HTTP 비교 요청을 확인한다. 원래 B 주소·변경된 C 주소·금액은 프록시 이벤트와 flow의 `lab3` 메타데이터에도 기록한다. TLS 연결이 차단된 HTTPS 시도에서는 복호화된 POST 본문이 보이지 않는 것이 정상이다.
+
+### 예상 결과
+
+| 조건 | 수신 주소·연결 결과 | 의미 |
+|---|---|---|
+| HTTP 정상 대조 | 서버가 B 주소 수신 | 원래 요청 확인 |
+| HTTP 가로채기 | 프록시에서 본문 관찰, 서버가 C 주소 수신 | 평문 요청의 변조 가능성 |
+| HTTPS 정상 대조 | 정상 인증서로 TLS 연결, 서버가 B 주소 수신 | 정상 서버 인증서 검증 대조군 |
+| HTTPS 가로채기 | 인증서 신뢰 오류로 실패 | 신뢰하지 않는 인증서를 통한 가로채기 차단 |
+
+HTTPS 오류 코드는 Node·인증서 버전에 따라 달라진다. 예: `UNABLE_TO_VERIFY_LEAF_SIGNATURE`. 네 번째 조건에서 이 오류는 실험의 예상 결과이므로 프록시 CA를 설치하거나 검증을 끄는 방식으로 “고치지” 않는다.
+
+### 해석과 한계
+
+- HTTPS는 올바른 서버 인증서 검증과 함께 사용할 때 통신 중 내용 노출·변조를 방어한다. 공격자의 CA를 신뢰하면 가로채기가 가능할 수 있다.
+- IP, 연결 시각·크기 등 메타데이터까지 모두 숨기는 것은 아니다.
+- HTTPS는 서버가 생성한 거래가 사용자의 의도와 같은지 자체적으로 검증하지 않는다. 5번의 의도·PSBT 검증은 별개의 방어 계층이다.
+- HTTPS 서버 종단이나 브라우저 자체가 장악된 상황은 이번 실험의 대상이 아니다.
+- 브라우저의 자체 인증서 경고 화면을 검사하는 기능은 아니다. 브라우저로 self-signed HTTPS 주소를 직접 열면 경고가 날 수 있으며, 이번 절차에서는 HTTP 대시보드와 별도 Node TLS 클라이언트를 사용한다.
+- 인증서·개인키·프록시 CA·접속 키는 `.local`에만 생성하며 저장소에 업로드하지 않는다. 생성한 인증서의 유효기간은 14일이다.
+
+검증 내역과 파일 설명은 [docs/LAB3-IMPLEMENTATION.md](docs/LAB3-IMPLEMENTATION.md)를 참고한다.
 
 <a id="lab-4"></a>
 ## ④ 요청과 거래 상태 추적
@@ -319,3 +399,7 @@ $tx | Select-Object txid, confirmations, blockhash, amount, fee
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\lab.ps1 Stop
 ```
+
+동일한 송금 형식의 요청을 HTTP와 HTTPS로 비교하는 실습을 진행함. 
+HTTP에서는 프록시가 수신 주소를 B에서 C로 변경해 서버에 전달했지만, HTTPS에서는 클라이언트가 신뢰하지 않는 프록시 인증서를 거부하여 요청 전달을 차단했다.
+ 이를 통해 통신 암호화와 서버 인증서 검증의 역할을 확인했다.

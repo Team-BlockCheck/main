@@ -8,7 +8,7 @@ import {spawn} from 'node:child_process';
 
 async function fixture(mode, version=0) {
   const root = await mkdtemp(path.join(tmpdir(),'blockcheck-http-'));
-  for (const name of ['index.mjs','intent.mjs','send-policy.mjs']) {
+  for (const name of ['index.mjs','intent.mjs','send-policy.mjs','transport-lab.mjs']) {
     await writeFile(path.join(root,name),await readFile(new URL(name,import.meta.url)));
   }
   await writeFile(path.join(root,'bitcoin.mjs'), `
@@ -40,7 +40,7 @@ export async function rpc(n,method,params) {
 `);
   await writeFile(path.join(root,'experiments.mjs'), "export const scenarios=[];export const bootstrap=async()=>({});export const runScenario=async()=>({});");
   const child = spawn(process.execPath,[path.join(root,'index.mjs')],{
-    env:{...process.env,LAB_TEST_DATA:'',LAB_SEND_MODE:mode,LAB_HOST:'127.0.0.1',LAB_PORT:'0',LAB_ORIGINS:'http://127.0.0.1:18080'},stdio:['ignore','pipe','pipe']
+    env:{...process.env,LAB_TEST_DATA:'',LAB_TLS:'',LAB_SEND_MODE:mode,LAB_HOST:'127.0.0.1',LAB_PORT:'0',LAB_ORIGINS:'http://127.0.0.1:18080'},stdio:['ignore','pipe','pipe']
   });
   let output=''; let errors='';
   child.stdout.on('data',d=>output+=d);
@@ -256,5 +256,14 @@ for(const mode of ['protected','vulnerable'])test(`unreadable v2 never signs in 
   assert.equal(r.events.find(e=>e.step==='psbt-check').data.outcome,'error');
   const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
   assert.equal(calls.includes('walletprocesspsbt'),false);assert.equal(calls.includes('sendrawtransaction'),false);
+ }finally{await f.close();}
+});
+
+test('transport comparison is admin-only and requires the dedicated TLS server',async()=>{
+ const f=await fixture('protected');try{
+  for(const role of ['A','B','C'])assert.equal((await f.request({action:'transport-compare'},role)).status,403);
+  const record=await f.finish(await f.request({action:'transport-compare'}));
+  assert.equal(record.status,'failed');assert.match(record.error,/start-transport-lab/);
+  assert.equal((await f.request({node:'A',to:'bcrt1qB',amount:1,action:'send'},'admin',undefined,undefined,'transport-probe')).status,400);
  }finally{await f.close();}
 });
