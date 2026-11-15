@@ -8,7 +8,7 @@ import {spawn} from 'node:child_process';
 
 async function fixture(mode, version=0, postsignCase='normal', evidenceCase={}) {
   const root = await mkdtemp(path.join(tmpdir(),'blockcheck-http-'));
-  for (const name of ['index.mjs','intent.mjs','send-policy.mjs','transfer-evidence.mjs']) {
+  for (const name of ['index.mjs','intent.mjs','send-policy.mjs','transfer-evidence.mjs','experiment-trace.mjs']) {
     await writeFile(path.join(root,name),await readFile(new URL(name,import.meta.url)));
   }
   await writeFile(path.join(root,'bitcoin.mjs'), `
@@ -92,13 +92,13 @@ export async function verifyPostsign(draft){
   }
   if(!port)throw new Error('Fixture did not start: '+errors);
   const keys=JSON.parse(await readFile(path.join(root,'.local/access.json'),'utf8'));
-  const request=async(payload,role='admin',origin,sessionToken,endpoint=payload?'actions':'state')=>{
+  const request=async(payload,role='admin',origin,sessionToken,endpoint=payload?'actions':'state',extraHeaders={})=>{
     const headers={Authorization:'Bearer '+keys[role]};
     if(origin)headers.Origin=origin;
     if(sessionToken!==undefined)headers['X-Lab-Session']=sessionToken;
     if(payload)headers['Content-Type']='application/json';
     return fetch('http://127.0.0.1:'+port+'/api/'+endpoint,{
-      method:payload?'POST':'GET',headers,...(payload?{body:JSON.stringify({confirm:'REGTEST',...payload})}:{})
+      method:payload?'POST':'GET',headers:{...headers,...extraHeaders},...(payload?{body:JSON.stringify({confirm:'REGTEST',...payload})}:{})
     });
   };
   const session=async(psbtLab,role='admin')=>{
@@ -108,24 +108,105 @@ export async function verifyPostsign(draft){
     assert.match(result.sessionToken,/^[a-f0-9]{64}$/);return result.sessionToken;
   };
   const preflight=async()=>fetch('http://127.0.0.1:'+port+'/api/session',{
-    method:'OPTIONS',headers:{Origin:'http://127.0.0.1:18080','Access-Control-Request-Headers':'Authorization, Content-Type, X-Lab-Session'}
+    method:'OPTIONS',headers:{Origin:'http://127.0.0.1:18080','Access-Control-Request-Headers':'Authorization, Content-Type, X-Lab-Session, X-Experiment-ID'}
   });
+  const trace=async(sessionToken,role='admin')=>{
+    const response=await request({},role,undefined,sessionToken,'trace');
+    assert.equal(response.status,200);
+    const {traceId}=await response.json();
+    assert.match(traceId,/^EXP-\d{6,}$/);
+    assert.equal(response.headers.get('X-Experiment-ID'),traceId);
+    return traceId;
+  };
   const intent=async()=>{
     const id='a'.repeat(32);await mkdir(path.join(root,'.local/trusted-intents'),{recursive:true});
     await writeFile(path.join(root,'.local/trusted-intents',id+'.json'),JSON.stringify({node:'A',address:'bcrt1qB',amount:1,createdAt:Date.now()}));return id;
   };
   const finish=async response=>{
     assert.equal(response.status,202);
-    const {id}=await response.json();
+    const {id,traceId}=await response.json();
+    assert.match(traceId,/^EXP-\d{6,}$/);
+    assert.equal(response.headers.get('X-Experiment-ID'),traceId);
     for(let i=0;i<200;i++){
       const state=await(await request()).json();const record=state.history.find(r=>r.id===id);
-      if(record)return record;
+      if(record){
+        assert.equal(record.traceId,traceId);
+        assert(record.events.every(event=>event.traceId===traceId));
+        if(record.evidence)assert.equal(record.evidence.traceId,traceId);
+        return record;
+      }
       await new Promise(r=>setTimeout(r,10));
     }throw new Error('Job timeout');
   };
   const close=async()=>{child.kill();await new Promise(r=>child.exitCode!==null?r():child.once('exit',r));await rm(root,{recursive:true,force:true});};
-  return {root,request,session,preflight,intent,finish,close};
+  return {root,request,session,preflight,trace,intent,finish,close};
 }
+
+test('authenticated reservations create increasing trace IDs and expose them to the browser',async()=>{
+ const f=await fixture('protected');try{
+  assert.equal((await f.request({},'unknown',undefined,undefined,'trace')).status,401);
+  const token=await f.session(false);
+  const first=await f.trace(token);const second=await f.trace(token);
+  assert.equal(Number(second.slice(4)),Number(first.slice(4))+1);
+  const preflight=await f.preflight();
+  assert.match(preflight.headers.get('access-control-allow-headers'),/X-Experiment-ID/i);
+  const response=await f.request({action:'bootstrap'},'admin','http://127.0.0.1:18080',token,'actions',{'X-Experiment-ID':first});
+  assert.match(response.headers.get('access-control-expose-headers'),/X-Experiment-ID/i);
+  const record=await f.finish(response);
+  assert.equal(record.traceId,first);
+ }finally{await f.close();}
+});
+
+test('a reserved trace ID is single-use and stays bound to its role and session',async()=>{
+ const f=await fixture('protected');try{
+  const first=await f.session(false,'A');const other=await f.session(false,'A');const wrongRole=await f.session(false,'B');
+  const traceId=await f.trace(first,'A');
+  const header={'X-Experiment-ID':traceId};
+  const payload={action:'send',node:'A',to:'bcrt1qB',amount:1};
+  assert.equal((await f.request(payload,'A',undefined,other,'actions',header)).status,409);
+  assert.equal((await f.request({action:'send',node:'B',to:'bcrt1qA',amount:1},'B',undefined,wrongRole,'actions',header)).status,409);
+  const record=await f.finish(await f.request(payload,'A',undefined,first,'actions',header));
+  assert.equal(record.traceId,traceId);assert.equal(record.status,'passed');
+  assert.equal((await f.request(payload,'A',undefined,first,'actions',header)).status,409);
+ }finally{await f.close();}
+});
+
+test('malformed and unreserved trace headers cannot start a signing job',async()=>{
+ const f=await fixture('protected');try{
+  const token=await f.session(false,'A');
+  const payload={action:'send',node:'A',to:'bcrt1qB',amount:1};
+  for(const traceId of ['', 'EXP-not-a-number', '1', 'x'.repeat(100)]){
+   assert.equal((await f.request(payload,'A',undefined,token,'actions',{'X-Experiment-ID':traceId})).status,400);
+  }
+  assert.equal((await f.request(payload,'A',undefined,token,'actions',{'X-Experiment-ID':'EXP-999999'})).status,409);
+  const state=await(await f.request()).json();assert.equal(state.busy,null);assert.deepEqual(state.history,[]);
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+test('legacy clients receive automatic trace IDs without accepting a caller-supplied body alias',async()=>{
+ const f=await fixture('protected');try{
+  const token=await f.session(false,'A');
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1,traceId:'EXP-999999'},'A',undefined,token));
+  assert.equal(record.status,'passed');assert.match(record.traceId,/^EXP-\d{6,}$/);
+  assert.notEqual(record.traceId,'EXP-999999');
+  const original=record.id;
+  assert.match(original,/^[a-f0-9]{16}$/);
+  assert.notEqual(original,record.traceId);
+ }finally{await f.close();}
+});
+
+test('a failed protected send preserves the same trace ID across response, events and evidence',async()=>{
+ const f=await fixture('protected');try{
+  const token=await f.session(true,'A');const intentId=await f.intent();const traceId=await f.trace(token,'A');
+  const response=await f.request({action:'send',node:'A',to:'bcrt1qC',amount:1,intentId,traceId:'EXP-999999',sendMode:'vulnerable'},'A',undefined,token,'actions',{'X-Experiment-ID':traceId});
+  const record=await f.finish(response);
+  assert.equal(record.status,'failed');assert.equal(record.traceId,traceId);assert.equal(record.sendMode,'protected');
+  assert.equal(record.evidence.traceId,traceId);assert.equal(record.evidence.signed,false);
+  assert(record.events.some(event=>event.step==='intent-check'&&event.traceId===traceId&&event.data.matched===false));
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
 
 test('post-sign lab requires an ordinary admin session and cannot be enabled by body flags',async()=>{
  const f=await fixture('protected');try{

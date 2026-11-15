@@ -154,13 +154,27 @@ export default function App() {
   const refreshing = useRef(null);
   const auth = useRef(0);
   async function api(route, body) {
-    const response = await fetch(`${endpoint.replace(/\/$/, '')}/api/${route}`, {
-      method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${key.trim()}`, ...(sessionToken.current ? { 'X-Lab-Session': sessionToken.current } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      ...(body ? { body: JSON.stringify(body) } : {})
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-    return data;
+    const epoch = auth.current;
+    let traceId;
+    if (route === 'actions' && body) {
+      const reservation = await api('trace', {});
+      if (auth.current !== epoch) throw new Error('접속 정보가 변경되어 요청을 중단했습니다.');
+      if (!/^EXP-\d{6,}$/.test(reservation.traceId || '')) throw new Error('실행 ID를 발급받지 못했습니다.');
+      traceId = reservation.traceId;
+    }
+    try {
+      const response = await fetch(`${endpoint.replace(/\/$/, '')}/api/${route}`, {
+        method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${key.trim()}`, ...(sessionToken.current ? { 'X-Lab-Session': sessionToken.current } : {}), ...(traceId ? { 'X-Experiment-ID': traceId } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {})
+      });
+      const data = await response.json();
+      if (!response.ok) throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { traceId: data.traceId || response.headers.get('X-Experiment-ID') || traceId });
+      return data;
+    } catch (error) {
+      const failedTraceId = error.traceId || traceId;
+      if (failedTraceId) throw new Error(`${error.message} (실행 ID: ${failedTraceId})`);
+      throw error;
+    }
   }
   async function refresh() {
     const epoch = auth.current;
@@ -230,7 +244,7 @@ export default function App() {
       if (action === 'postsign-verify' && state.postsign.stage !== 'mutated') throw new Error('수신 주소를 변경한 뒤 검증 결과를 비교하세요.');
       const job = await api('actions', { action, ...(action === 'postsign-prepare' ? { amount: Number(postsignAmount) } : { experimentId: state.postsign.id }), confirm: 'REGTEST' });
       if (auth.current !== epoch) return;
-      setPostsignJob({ id: job.id, action });
+      setPostsignJob({ id: job.id, action, traceId: job.traceId });
       await refresh();
     } catch (e) {
       if (auth.current === epoch) { setPostsignError(e.message); await refresh(); }
@@ -262,6 +276,7 @@ export default function App() {
           {state.busy && <Text accessibilityRole="status" numberOfLines={1} style={[s.caption, s.screenStatus]}>{names[state.busy.kind] || '실습 작업'} 진행 중</Text>}
         </View>
         <View style={s.screenBody}>
+      {!!state.busy?.traceId && <Text selectable style={s.mono}>실행 ID: {state.busy.traceId}</Text>}
       {tab === 'overview' && <>
         <View style={s.table}><View style={s.tableHeading}><Text style={s.label}>노드 현황</Text></View>{state.nodes.map(n => <Pressable accessibilityRole="button" accessibilityLabel={`노드 ${n.id} 상세 보기`} key={n.id} onPress={() => chooseNode(n.id)} style={s.nodeRow}><View style={s.row}><Text style={s.subheading}>노드 {n.id}</Text><Tag warning={!n.online || !n.active}>{!n.online ? '연결 안 됨' : n.active ? '연결됨' : '분리됨'}</Tag></View><View style={[s.nodeValues, !wide && { flexBasis: '100%' }]}><Text style={s.body}>블록 {n.height ?? '—'}개</Text><Text style={s.body}>피어 {n.peers?.length ?? '—'}개</Text><Text style={s.body}>미확정 {n.mempool?.length ?? '—'}건</Text><Text style={s.balanceSmall}>{money(n.balance)}</Text></View></Pressable>)}</View>
         <View style={[s.card, { width: '100%' }]}><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.actionRow}><Button title={ready ? '준비 상태 다시 확인' : '테스트 시작'} disabled={busy} onPress={() => ask('bootstrap')} />{ready && <Button title="코인 보내기" onPress={() => chooseNode('A')} />}<Button title="전체 데이터 삭제" danger disabled={busy} onPress={() => ask('reset')} /></ScrollView></View>
@@ -299,6 +314,7 @@ export default function App() {
             <Button title="검증 결과 비교" secondary disabled={busy || state.postsign?.expired || state.postsign?.stage !== 'mutated'} onPress={() => runPostsign('postsign-verify')} />
           </View>
           {!!(postsignSending || postsignJob) && <Text accessibilityRole="status" style={s.caption}>{names[postsignSending || postsignJob.action]} 진행 중</Text>}
+          {!!postsignJob?.traceId && <Text selectable style={s.mono}>실행 ID: {postsignJob.traceId}</Text>}
           {!!postsignError && <Text accessibilityRole="alert" style={{ color: palette.orange }}>{postsignError}</Text>}
           {state.postsign ? <>
             <Text style={s.caption}>현재 단계: {state.postsign.expired ? '실험 만료. 원본 거래를 다시 준비하세요.' : ({ prepared: '원본 준비 완료', mutated: '수신 주소 변경 완료', verified: '검증 비교 완료' }[state.postsign.stage] || '상태 확인 중')}</Text>
@@ -307,10 +323,10 @@ export default function App() {
         </View>}
       </>}
       {tab === 'experiments' && <><Text style={s.body}>처음에는 네트워크 분리부터 하나씩 진행하세요. 완료 후 결과 확인에서 검증 증거를 볼 수 있습니다.</Text>{!ready && <View style={s.note}><Text style={s.body}>먼저 실습 준비에서 지갑과 코인을 준비하세요.</Text></View>}<View style={s.table}>{state.scenarios.map((scenario,i) => <View key={scenario.id} style={[s.experimentRow, !wide && s.column]}><Text style={s.listNumber}>{i+1}.</Text><View style={{ flex: 1, gap: 8 }}><View style={s.row}><Text style={s.subheading}>{scenario.title}</Text><Tag warning={scenario.level.includes('상')}>난이도 {scenario.level}</Tag></View><Text style={s.body}>{scenario.detail}</Text></View><Button title="실험하기" secondary disabled={busy || !ready} onPress={() => ask('experiment', { scenario: scenario.id })} /></View>)}</View><Text style={s.caption}>포크 실험 후에는 우세 체인으로 다시 연결합니다. 51%는 원리 시연이며 대규모 공격 성능은 측정하지 않습니다.</Text></>}
-      {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" key={r.id} onPress={() => setDetail(r)} style={s.historyRow}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View><Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')} · {historySummary(r)}</Text><Text style={s.body}>{r.error || (r.kind === 'send' ? (r.status === 'passed' ? '송금 완료' : '송금 실패') : (r.status === 'passed' ? '처리 완료' : '처리 실패'))}</Text></Pressable>)}</View>}
+      {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" key={r.id} onPress={() => setDetail(r)} style={s.historyRow}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View>{!!r.traceId && <Text selectable style={s.mono}>실행 ID: {r.traceId}</Text>}<Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')} · {historySummary(r)}</Text><Text style={s.body}>{r.error || (r.kind === 'send' ? (r.status === 'passed' ? '송금 완료' : '송금 실패') : (r.status === 'passed' ? '처리 완료' : '처리 실패'))}</Text></Pressable>)}</View>}
         </View>
       </View>
-      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View><TransferEvidence record={detail} />{detail?.kind?.startsWith('postsign-') && <><Text style={s.subheading}>서명 후 변조 검증</Text><Text style={s.caption}>검사만 수행하며 실제 송금과 블록 생성은 하지 않습니다.</Text><PostsignEvidence draft={postsignRecordEvidence(detail)} />{!!detail.error && <Text style={{ color: palette.orange }}>{detail.error}</Text>}</>}<Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></ScrollView></View></View></Modal>
+      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View>{!!detail?.traceId && <><Text style={s.label}>실행 ID</Text><Text selectable style={s.mono}>{detail.traceId}</Text></>}<TransferEvidence record={detail} />{detail?.kind?.startsWith('postsign-') && <><Text style={s.subheading}>서명 후 변조 검증</Text><Text style={s.caption}>검사만 수행하며 실제 송금과 블록 생성은 하지 않습니다.</Text><PostsignEvidence draft={postsignRecordEvidence(detail)} />{!!detail.error && <Text style={{ color: palette.orange }}>{detail.error}</Text>}</>}<Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></ScrollView></View></View></Modal>
     </>}
     <Modal visible={!!pending} transparent animationType="fade" onRequestClose={() => { if (!sending) setPending(null); }}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card} keyboardShouldPersistTaps="handled"><Text style={s.heading}>{pendingTitle}</Text><Text style={s.body}>{pendingText}</Text>{!!error && <Text accessibilityRole="alert" style={{ color: palette.orange }}>{error}</Text>}<View style={s.row}><Button title={sending ? '요청 중…' : pending?.action === 'reset' ? '삭제하고 초기화' : '확인'} danger={pending?.action === 'reset'} onPress={execute} disabled={sending} /><Button title="취소" secondary onPress={() => setPending(null)} disabled={sending} /></View></ScrollView></View></View></Modal>
     {!!error && !pending && <View accessibilityRole="alert" style={s.banner}><Text style={{ color: palette.orange }}>{error}</Text></View>}

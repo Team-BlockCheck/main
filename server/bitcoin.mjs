@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { traceRpc } from './experiment-trace.mjs';
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const nodes = ['A', 'B', 'C'];
@@ -11,15 +12,18 @@ export const walletName = n => `lab-user-${n}`;
 export const minerWalletName = n => `lab-miner-${n}`;
 export async function rpc(n, method, params = [], wallet = false) {
   if (!nodes.includes(n)) throw new Error('Unknown node');
-  const cookie = await readFile(path.join(dataRoot, n, 'regtest', '.cookie'), 'utf8');
-  const selectedWallet = wallet === true ? walletName(n) : typeof wallet === 'string' ? wallet : null;
-  const response = await fetch(`http://127.0.0.1:${ports[n]}/${selectedWallet ? `wallet/${selectedWallet}` : ''}`, {
-    method: 'POST', headers: { Authorization: `Basic ${Buffer.from(cookie.trim()).toString('base64')}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(15000)
+  return traceRpc(n, method, async rpcId => {
+    const cookie = await readFile(path.join(dataRoot, n, 'regtest', '.cookie'), 'utf8');
+    const selectedWallet = wallet === true ? walletName(n) : typeof wallet === 'string' ? wallet : null;
+    const response = await fetch(`http://127.0.0.1:${ports[n]}/${selectedWallet ? `wallet/${selectedWallet}` : ''}`, {
+      method: 'POST', headers: { Authorization: `Basic ${Buffer.from(cookie.trim()).toString('base64')}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: rpcId, method, params }), signal: AbortSignal.timeout(15000)
+    });
+    const data = await response.json();
+    if (data.error) throw new Error(`${method}: ${data.error.message}`);
+    if (data.id !== rpcId) throw new Error(`${method}: RPC 응답 ID가 일치하지 않습니다.`);
+    return data.result;
   });
-  const data = await response.json();
-  if (data.error) throw new Error(`${method}: ${data.error.message}`);
-  return data.result;
 }
 export async function guard() {
   for (const n of nodes) {

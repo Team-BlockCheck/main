@@ -10,6 +10,7 @@ import { loadIntent, consumeIntent, psbtOutputs as decodeOutputs } from './inten
 import { readSendMode, inspectBeforeSigning } from './send-policy.mjs';
 import { preparePostsign, mutatePostsign, verifyPostsign, publicPostsign } from './postsign.mjs';
 import { transactionEvidence, sameOutputs, balanceChanges, observeMempools } from './transfer-evidence.mjs';
+import { createTraceAllocator, traceIdPattern, withTrace } from './experiment-trace.mjs';
 
 const sendMode = readSendMode(process.env.LAB_SEND_MODE);
 const host = process.env.LAB_HOST || '127.0.0.1';
@@ -32,7 +33,9 @@ catch (e) {
 let history = [];
 try { history = JSON.parse(await readFile(historyFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
 let busy = null;
-let currentEvents = [];
+const allocateTrace = createTraceAllocator(local, history);
+const traceReservations = new Map();
+const traceLifetime = 15 * 60 * 1000;
 const limit = 16384;
 // The login selection belongs to one authenticated browser session, never the server.
 const sessions = new Map();
@@ -72,16 +75,35 @@ async function resetLab() {
   });
   return { reset: true, nodes: await snapshot() };
 }
-async function launch(kind, role, task, { clearHistory = false, jobSendMode = sendMode, psbtLab = true } = {}) {
+async function reserveTrace(role, session) {
+  const now = Date.now();
+  for (const [id, reservation] of traceReservations) if (now - reservation.createdAt >= traceLifetime) traceReservations.delete(id);
+  const traceId = await allocateTrace();
+  traceReservations.set(traceId, { role, session, createdAt: Date.now() });
+  return traceId;
+}
+async function claimTrace(traceId, role, session) {
+  if (traceId === undefined) return allocateTrace(); // Existing CLI clients need no extra request.
+  assert(typeof traceId === 'string' && traceIdPattern.test(traceId), '실행 ID 형식이 올바르지 않습니다.');
+  const reservation = traceReservations.get(traceId);
+  assert(reservation && reservation.role === role && reservation.session === session && Date.now() - reservation.createdAt < traceLifetime,
+    '현재 접속에서 예약한 새 실행 ID가 필요합니다.', 409);
+  traceReservations.delete(traceId);
+  return traceId;
+}
+async function launch(kind, role, task, { clearHistory = false, jobSendMode = sendMode, psbtLab = true, requestTraceId, session } = {}) {
   assert(!busy, '다른 작업이 실행 중입니다.', 409);
-  const record = { id: randomBytes(8).toString('hex'), kind, role, sendMode: jobSendMode, psbtLab, startedAt: new Date().toISOString(), status: 'running', events: [] };
-  busy = record; currentEvents = record.events;
-  const log = (step, data) => currentEvents.push({ at: new Date().toISOString(), step, data });
+  const traceId = await claimTrace(requestTraceId, role, session);
+  assert(!busy, '다른 작업이 실행 중입니다.', 409);
+  const record = { id: randomBytes(8).toString('hex'), traceId, kind, role, sendMode: jobSendMode, psbtLab, startedAt: new Date().toISOString(), status: 'running', events: [] };
+  busy = record;
+  const log = (step, data) => record.events.push({ at: new Date().toISOString(), traceId, step, data });
   // Respond immediately; progress and final evidence are available through /api/state.
   setImmediate(async () => {
-    try { record.evidence = await task(log); record.status = 'passed'; }
+    try { record.evidence = await withTrace(traceId, log, () => task(log)); record.status = 'passed'; }
     catch (e) { record.status = 'failed'; record.error = e.message; if (e.evidence) record.evidence = e.evidence; }
     finally {
+      if (record.evidence && typeof record.evidence === 'object' && !Array.isArray(record.evidence)) record.evidence.traceId = traceId;
       record.endedAt = new Date().toISOString();
       if (clearHistory && record.status === 'passed') history = [];
       else { history.unshift(record); history = history.slice(0, 50); }
@@ -90,9 +112,11 @@ async function launch(kind, role, task, { clearHistory = false, jobSendMode = se
       busy = null;
     }
   });
-  return { id: record.id };
+  return { id: record.id, traceId };
 }
 function send(res, status, data) {
+  const traceId = res.getHeader('X-Experiment-ID');
+  if (traceId && data && typeof data === 'object' && !Array.isArray(data)) data = { ...data, traceId };
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   res.end(JSON.stringify(data));
 }
@@ -107,8 +131,9 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     }
+    res.setHeader('Access-Control-Expose-Headers', 'X-Experiment-ID');
     if (req.method === 'OPTIONS') {
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Lab-Session');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Lab-Session, X-Experiment-ID');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS'); res.writeHead(204); res.end(); return;
     }
     const url = new URL(req.url, 'http://localhost');
@@ -138,6 +163,12 @@ const server = http.createServer(async (req, res) => {
       sessions.set(sessionToken, { role, psbtLab: input.psbtLab });
       send(res, 200, { sessionToken, psbtLab: input.psbtLab }); return;
     }
+    if (req.method === 'POST' && url.pathname === '/api/trace') {
+      await body(req);
+      const traceId = await reserveTrace(role, session);
+      res.setHeader('X-Experiment-ID', traceId);
+      send(res, 200, { traceId }); return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/state') {
       const status = await snapshot();
       const recipientAddresses = Object.fromEntries(await Promise.all(nodes.map(async n => {
@@ -150,6 +181,11 @@ const server = http.createServer(async (req, res) => {
         postsign: role === 'admin' && session && !psbtLab ? postsignSummary(session.postsign) : null }); return;
     }
     assert(req.method === 'POST' && url.pathname === '/api/actions', '찾을 수 없는 API', 404);
+    const requestTraceId = req.headers['x-experiment-id'];
+    if (requestTraceId !== undefined) {
+      assert(typeof requestTraceId === 'string' && traceIdPattern.test(requestTraceId), '실행 ID 형식이 올바르지 않습니다.');
+      res.setHeader('X-Experiment-ID', requestTraceId);
+    }
     const input = await body(req);
     assert(input.confirm === 'REGTEST', '실행 확인이 필요합니다.');
     const adminActions = ['bootstrap', 'experiment', 'recover', 'fund', 'zero', 'reset', ...postsignActions];
@@ -297,7 +333,8 @@ const server = http.createServer(async (req, res) => {
           : evidence.balances.every(row => row.delta !== null) ? true : null;
         log('balances-after', evidence.balances);
       }
-    }, { clearHistory: input.action === 'reset', jobSendMode: requestSendMode, psbtLab });
+    }, { clearHistory: input.action === 'reset', jobSendMode: requestSendMode, psbtLab, requestTraceId, session });
+    res.setHeader('X-Experiment-ID', job.traceId);
     send(res, 202, job);
   } catch (e) {
     send(res, e.status || 500, { error: e.status ? e.message : '요청 처리 실패. PC의 노드 상태와 서버 로그를 확인하세요.' });

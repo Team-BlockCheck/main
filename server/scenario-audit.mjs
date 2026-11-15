@@ -51,6 +51,15 @@ async function stop(child) {
 const chainState = async () => (await snapshot()).map(({ id, height, hash, balance, mempool }) => ({ id, height, hash, balance, mempool }));
 async function request(endpoint, payload, { role = 'admin', token, route = 'direct' } = {}) {
   const headers = { Authorization: `Bearer ${keys[role]}`, Origin: route === 'reverse' ? proxyBase : base, ...(token ? { 'X-Lab-Session': token } : {}), ...(payload ? { 'Content-Type': 'application/json' } : {}) };
+  let requestTraceId = null;
+  if (endpoint === 'actions' && payload) {
+    const reservation = await request('trace', {}, { role, token, route });
+    assert.equal(reservation.status, 200, JSON.stringify(reservation.data));
+    requestTraceId = reservation.data.traceId;
+    assert.match(requestTraceId, /^EXP-\d{6,}$/);
+    assert.equal(reservation.responseTraceId, requestTraceId);
+    headers['X-Experiment-ID'] = requestTraceId;
+  }
   const target = route === 'reverse' ? proxyBase : base;
   if (route === 'forward') {
     // Browsers use the destination authority, not the proxy listener, as Host.
@@ -61,14 +70,14 @@ async function request(endpoint, payload, { role = 'admin', token, route = 'dire
       const req = http.request({ hostname: '127.0.0.1', port: proxyPort, path: `${base}/api/${endpoint}`, method: payload ? 'POST' : 'GET', headers }, res => {
         let body = '';
         res.setEncoding('utf8'); res.on('data', chunk => { body += chunk; });
-        res.on('end', () => { try { resolve({ status: res.statusCode, data: JSON.parse(body) }); } catch (error) { reject(error); } });
+        res.on('end', () => { try { resolve({ status: res.statusCode, data: JSON.parse(body), requestTraceId, responseTraceId: res.headers['x-experiment-id'] ?? null }); } catch (error) { reject(error); } });
       });
       req.on('error', reject); req.setTimeout(20000, () => req.destroy(new Error('Proxy request timeout')));
       req.end(data);
     });
   }
   const response = await fetch(`${target}/api/${endpoint}`, { method: payload ? 'POST' : 'GET', headers, ...(payload ? { body: JSON.stringify(payload) } : {}), signal: AbortSignal.timeout(20000) });
-  return { status: response.status, data: await response.json() };
+  return { status: response.status, data: await response.json(), requestTraceId, responseTraceId: response.headers.get('X-Experiment-ID') };
 }
 async function login(psbtLab, route = 'direct') {
   const response = await request('session', { psbtLab }, { route });
@@ -77,12 +86,30 @@ async function login(psbtLab, route = 'direct') {
 }
 async function finish(response) {
   assert.equal(response.status, 202, JSON.stringify(response.data));
+  assert.match(response.data.traceId, /^EXP-\d{6,}$/);
+  assert.equal(response.responseTraceId, response.data.traceId);
+  assert.equal(response.requestTraceId, response.data.traceId);
   let result;
   await waitFor(async () => {
     const state = (await request('state')).data;
     result = state.history.find(item => item.id === response.data.id);
     return !!result;
   }, 'API job did not finish', 45000);
+  assert.equal(result.traceId, response.data.traceId);
+  assert(result.events.every(event => event.traceId === result.traceId), 'Every saved event must retain its execution ID');
+  if (result.evidence) assert.equal(result.evidence.traceId, result.traceId);
+  const rpcEvents = result.events.filter(event => event.step === 'rpc');
+  assert(rpcEvents.length > 0, 'Actual Core RPC calls must be connected to the execution ID');
+  const rpcIds = rpcEvents.map(event => event.data.rpcId);
+  assert.equal(new Set(rpcIds).size, rpcIds.length, 'RPC request IDs must be unique within a job');
+  for (const event of rpcEvents) {
+    assert.equal(typeof event.data.rpcId, 'string');
+    assert(event.data.rpcId.includes(result.traceId), 'RPC ID must identify the originating execution');
+    assert(nodes.includes(event.data.node));
+    assert.equal(typeof event.data.method, 'string');
+    assert.equal(typeof event.data.success, 'boolean');
+    assert(Number.isFinite(event.data.durationMs) && event.data.durationMs >= 0);
+  }
   return result;
 }
 async function sampleMempools() {
@@ -190,7 +217,7 @@ async function completedTransfer(id, { token, route = 'direct', requestedAddress
   assert.equal(saw[actualRecipient], true, 'Independent RPC sampler did not observe recipient mempool');
   const evidence = { id, route, amount, requestedAddress, actualRecipient, job: safeJson(job), rpc: { txid: decoded.txid, outputs: decoded.vout, signaturesPresent: decoded.vin.every(v => v.txinwitness?.length === 2), block: receipt.block, blockContainsTransaction: true, senderConfirmations: sent.confirmations, receiverConfirmations: received.confirmations, fee: -sent.fee }, before, after, preMineMempoolObserved: saw, mempoolSampleCount: samples.length };
   transfers.push(evidence);
-  record(id, [1, 2, 6, 7], 'pass', { route, actualRecipient, txid: receipt.txid, block: receipt.block, confirmations: sent.confirmations, balancesMatch: true, savedActualOutputsMatch: true, blockMembershipVerified: receipt.blockVerified, savedMempoolObservation: observation, preMineMempoolObserved: saw });
+  record(id, [1, 2, 4, 6, 7], 'pass', { route, traceId: job.traceId, actualRecipient, txid: receipt.txid, block: receipt.block, confirmations: sent.confirmations, balancesMatch: true, savedActualOutputsMatch: true, blockMembershipVerified: receipt.blockVerified, savedMempoolObservation: observation, preMineMempoolObserved: saw });
   return evidence;
 }
 async function refusedTransfer(id, token, intentId, to, amount, route = 'direct') {
@@ -260,7 +287,7 @@ try {
   await mkdir(dataRoot, { recursive: true });
   report.source.head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   report.source.workingTreeDirty = !!execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim();
-  report.source.hashes = Object.fromEntries(await Promise.all(['server/index.mjs', 'server/transfer-evidence.mjs', 'server/intent.mjs', 'server/postsign.mjs', 'attack.py', 'app/App.js'].map(async file => [file, createHash('sha256').update(await readFile(path.join(root, file))).digest('hex')])));
+  report.source.hashes = Object.fromEntries(await Promise.all(['server/index.mjs', 'server/bitcoin.mjs', 'server/experiment-trace.mjs', 'server/transfer-evidence.mjs', 'server/intent.mjs', 'server/postsign.mjs', 'attack.py', 'app/App.js'].map(async file => [file, createHash('sha256').update(await readFile(path.join(root, file))).digest('hex')])));
   report.environment.node = process.version;
   await access(executable);
   if (mitmdump) {
@@ -291,7 +318,24 @@ try {
   apiChild.stdout.on('data', data => { apiOutput += data; }); apiChild.stderr.on('data', data => { apiOutput += data; });
   await waitFor(async () => { if (apiChild.exitCode !== null) throw new Error(`API exited: ${apiOutput}`); try { return (await fetch(`${base}/api/state`)).status === 401; } catch { return false; } }, 'Audit API startup failed', 30000);
   keys = JSON.parse(await readFile(path.join(dataRoot, 'api', 'access.json'), 'utf8'));
-  await writeFile(path.join(dataRoot, 'audit-proxy.py'), `import json, os\nfrom mitmproxy import http\n\ndef request(flow):\n    if os.environ.get('LAB_AUDIT_LOGIN_DOWNGRADE') == '1' and flow.request.host in ('127.0.0.1','localhost') and flow.request.path == '/api/session' and flow.request.method == 'POST':\n        body=json.loads(flow.request.get_text())\n        body['psbtLab']=False\n        flow.request.set_text(json.dumps(body))\n\ndef response(flow):\n    if flow.request.path not in ('/api/actions','/api/session') or flow.request.method != 'POST': return\n    try:\n        body=json.loads(flow.request.get_text())\n        reply=json.loads(flow.response.get_text())\n    except Exception: return\n    evidence={'at':flow.request.timestamp_start,'method':flow.request.method,'path':flow.request.path,'status':flow.response.status_code,'action':body.get('action'),'node':body.get('node'),'to':body.get('to'),'amount':body.get('amount'),'intentPresent':'intentId' in body,'psbtLab':body.get('psbtLab'),'jobId':reply.get('id'),'metadata':flow.metadata.get('http_lab')}\n    with open(os.environ['LAB_AUDIT_FLOW_LOG'],'a',encoding='utf8') as f:f.write(json.dumps(evidence)+'\\n')\n`);
+  await writeFile(path.join(dataRoot, 'audit-proxy.py'), `import json, os
+from mitmproxy import http
+
+def request(flow):
+    if os.environ.get('LAB_AUDIT_LOGIN_DOWNGRADE') == '1' and flow.request.host in ('127.0.0.1','localhost') and flow.request.path == '/api/session' and flow.request.method == 'POST':
+        body=json.loads(flow.request.get_text())
+        body['psbtLab']=False
+        flow.request.set_text(json.dumps(body))
+
+def response(flow):
+    if flow.request.path not in ('/api/actions','/api/session') or flow.request.method != 'POST': return
+    try:
+        body=json.loads(flow.request.get_text())
+        reply=json.loads(flow.response.get_text())
+    except Exception: return
+    evidence={'at':flow.request.timestamp_start,'method':flow.request.method,'path':flow.request.path,'status':flow.response.status_code,'action':body.get('action'),'node':body.get('node'),'to':body.get('to'),'amount':body.get('amount'),'intentPresent':'intentId' in body,'psbtLab':body.get('psbtLab'),'jobId':reply.get('id'),'traceId':reply.get('traceId'),'requestTraceId':flow.request.headers.get('X-Experiment-ID'),'responseTraceId':flow.response.headers.get('X-Experiment-ID'),'metadata':flow.metadata.get('http_lab')}
+    with open(os.environ['LAB_AUDIT_FLOW_LOG'],'a',encoding='utf8') as f:f.write(json.dumps(evidence)+'\\n')
+`);
   const standard = await login(false);
   const staticPage = await fetch(base);
   assert.equal(staticPage.status, 200);
@@ -330,12 +374,23 @@ try {
     record('http-login-mode-not-integrity-protected', 5, 'fail', { requestedCheckbox: true, serverSessionCheckbox: actualSession.psbtLab, actualMode: actualSession.sendMode, attackerScope: 'additional audit addon changes login; shipped attack.py only changes send destination' });
     await stop(proxyChild); proxyChild = null;
     const flowFiles = ['reverse-observe', 'reverse-attack', 'forward-attack', 'reverse-attack-login-downgrade'];
+    const finalHistory = (await request('state')).data.history;
     for (const file of flowFiles) {
       const flows = (await readFile(path.join(dataRoot, `${file}.jsonl`), 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
       report[`${file}-flows`] = flows;
-      if (file !== 'reverse-attack-login-downgrade') assert(flows.filter(f => f.action === 'send').every(f => f.jobId && f.metadata));
+      for (const flow of flows.filter(flow => flow.action === 'send')) {
+        const job = finalHistory.find(job => job.id === flow.jobId);
+        assert(job, 'Captured proxy response must identify a saved server job');
+        assert.match(flow.traceId, /^EXP-\d{6,}$/);
+        assert.equal(flow.requestTraceId, flow.traceId);
+        assert.equal(flow.responseTraceId, flow.traceId);
+        assert.equal(flow.traceId, job.traceId);
+        assert.equal(flow.metadata?.trace_id, flow.traceId);
+        assert.equal(flow.metadata?.job_id, job.id);
+        assert(job.events.some(event => event.step === 'rpc' && event.traceId === flow.traceId));
+      }
     }
-    record('proxy-job-history-correlation', 4, 'pass', { flowLogs: flowFiles, serverJobIdsInCapturedResponses: true, automaticProductCorrelation: false, pcapTested: false });
+    record('proxy-job-history-correlation', 4, 'pass', { flowLogs: flowFiles, serverJobIdsInCapturedResponses: true, automaticProductCorrelation: true, commonTraceIdsInRequestResponseProxyHistoryAndRpc: true, pcapTested: false });
   } else record('actual-mitmproxy-run', [2, 4, 5], 'unverified', { reason: 'No runnable mitmdump supplied; direct HTTP/Core tests do not replace proxy tests.' });
   const beforePostsign = await chainState();
   const prepared = await finish(await request('actions', { action: 'postsign-prepare', amount: 1, confirm: 'REGTEST' }, { token: standard }));
