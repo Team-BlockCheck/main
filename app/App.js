@@ -3,10 +3,11 @@ import { View, Text, TextInput, Pressable, ScrollView, Modal, StyleSheet, useWin
 
 const palette = { bg: '#f5f6f7', panel: '#ffffff', border: '#dce0e5', text: '#242a31', muted: '#69727d', green: '#365d85', orange: '#a35531' };
 const names = { bootstrap: '테스트 시작', recover: '연결 복구', fund: '10 BTC 추가', zero: '잔액 초기화', reset: '전체 데이터 초기화', send: '코인 보내기', partition: '네트워크 분리', fork: '블록체인 포크', reorg: '체인 재구성', 'double-spend': '이중 지불', signature: '잘못된 서명 검증', block: '변조 블록 검증', majority: '51% 공격 원리', network: '네트워크 제한 실습' };
-Object.assign(names, { 'postsign-prepare': '원본 거래 준비', 'postsign-mutate': '수신 주소 변경', 'postsign-verify': '검증 결과 비교' });
+Object.assign(names, { 'transport-compare': 'HTTP/HTTPS 비교', 'postsign-prepare': '원본 거래 준비', 'postsign-mutate': '수신 주소 변경', 'postsign-verify': '검증 결과 비교' });
 const money = value => value == null ? "'초기 설정 필요'" : `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 8 })} BTC`;
 const postsignRecordEvidence = record => record?.evidence || record?.events?.find(event => event.step === 'postsign-result')?.data;
 function historySummary(record) {
+  if (record.kind === 'transport-compare') return 'HTTP와 HTTPS의 요청 변조 및 인증서 검증 비교';
   if (record.kind?.startsWith('postsign-')) { const evidence = postsignRecordEvidence(record); return `서명 후 변조 검증${evidence?.amount != null ? ` / ${money(evidence.amount)}` : ''}`; }
   const transfer = record.evidence || record.events?.find(event => event.step === 'transfer')?.data;
   if (record.kind === 'send' && transfer?.from && transfer?.to && transfer?.amount != null) {
@@ -125,6 +126,28 @@ function PostsignEvidence({ draft, wide = false }) {
     </View>
     {!!draft.mutated && <Text style={s.body}>기존 서명 보존: {draft.signaturesPreserved === true ? '확인' : draft.signaturesPreserved === false ? '보존되지 않음' : '미확인'}</Text>}
     {draft.stage === 'verified' && <Text accessibilityRole="status" style={s.body}>{draft.outcome === 'signature-rejected' ? '원본은 허용되고 수신 주소를 바꾼 거래는 기존 서명 검증에 실패하여 거부되었습니다.' : '서명에 의한 거부를 확인하지 못했습니다. 각 거래의 검사 결과와 거부 사유를 확인하세요.'}</Text>}
+  </View>;
+}
+function TransportEvidence({ record }) {
+  if (!record || record.kind !== 'transport-compare') return null;
+  const result = record.evidence || record.events?.find(e => e.step === 'transport-result')?.data;
+  if (!result?.results) return <Text style={s.body}>{record.error || '통신 비교 준비 중'}</Text>;
+  return <View style={s.section}>
+    <Text style={s.heading}>HTTP/HTTPS 비교 결과</Text>
+    <Text style={s.subheading}>{result.outcome === 'verified' ? '비교 완료 / HTTPS 인증서 검증으로 가로채기 차단' : '일부 비교 미완료 / 오류 확인'}</Text>
+    <Text style={s.body}>검증 주체: Node.js TLS 클라이언트. 정상 서버 인증서만 신뢰하며 OS와 브라우저 신뢰 저장소는 변경하지 않습니다.</Text>
+    {result.results.map(item => <View style={s.transportCase} key={item.id}>
+      <Text style={s.subheading}>{item.label}</Text>
+      <Text style={s.body}>결과: {item.outcome === 'verified' ? '확인됨' : '판단 보류'}</Text>
+      <Text style={s.label}>원래 B 수신 주소</Text><Text selectable style={s.mono}>{item.intendedRecipient}</Text>
+      {item.receivedRecipient ? <><Text style={s.label}>서버가 받은 수신 주소</Text><Text selectable style={s.mono}>{item.receivedRecipient}</Text>
+        <Text style={s.body}>주소 변경: {item.altered ? 'B → C 변경됨' : '변경 없음'} / 금액: {item.amount} BTC</Text></> : <Text style={s.body}>서버 응답에 수신 주소 없음</Text>}
+      {item.tlsProtocol && <Text style={s.body}>TLS 연결: {item.tlsProtocol}</Text>}
+      {item.certificateBlocked && <Text style={s.body}>신뢰하지 않는 인증서로 TLS 검증 실패 / 요청 본문 전달 차단</Text>}
+      {!!item.errorCode && <Text selectable style={s.mono}>{item.errorCode}: {item.error}</Text>}
+    </View>)}
+    <Text style={s.body}>{result.meaning}</Text>
+    <Text style={s.caption}>HTTPS도 공격자 CA를 신뢰하면 가로채기가 가능할 수 있습니다. 연결 대상과 시각 등 메타데이터까지 숨기는 기능은 아닙니다. 5번 PSBT 실습은 통신 보호와 별도의 거래 내용 검증입니다.</Text>
   </View>;
 }
 export default function App() {
@@ -257,9 +280,10 @@ export default function App() {
   const ask = (action, extra = {}) => { setError(''); setPending({ action, ...extra }); };
   const ready = state?.nodes.every(n => n.balance != null);
   const chooseNode = id => { setSelected(id); setTo(''); setTab('node'); };
+  const transportRecord = state?.history?.find(record => record.kind === 'transport-compare');
   const pageTitle = { overview: '대시보드', node: '코인 보내기', admin: '관리자', experiments: '보안 실험', history: '거래내역 확인' }[tab];
   const pendingTitle = pending && (pending.action === 'experiment' ? names[pending.scenario] : names[pending.action]);
-  const pendingText = !pending ? '' : pending.action === 'send' ? `노드 ${pending.node}에서 노드 ${pending.to}로 ${pending.amount} BTC를 보냅니다. 수수료가 별도로 필요합니다. 전송 후 서버가 테스트 블록을 자동 생성하여 거래를 확정합니다.` : pending.action === 'fund' ? `노드 ${pending.node}에 10 BTC를 추가합니다.` : pending.action === 'zero' ? `노드 ${pending.node}의 잔액을 0 BTC로 만듭니다.` : pending.action === 'reset' ? 'A·B·C의 블록, 지갑, 잔액, 피어 기록과 전체 거래내역을 삭제합니다.' : pending.action === 'bootstrap' ? '실습용 지갑을 준비합니다.' : pending.action === 'recover' ? '노드를 다시 연결하고 같은 체인으로 동기화합니다.' : state?.scenarios.find(item => item.id === pending.scenario)?.detail;
+  const pendingText = !pending ? '' : pending.action === 'transport-compare' ? '송금 형식의 요청을 HTTP와 HTTPS로 전송해 주소 변경과 인증서 검증 결과를 비교합니다. 실제 거래를 생성하거나 송금하지 않습니다.' : pending.action === 'send' ? `노드 ${pending.node}에서 노드 ${pending.to}로 ${pending.amount} BTC를 보냅니다. 수수료가 별도로 필요합니다. 전송 후 서버가 테스트 블록을 자동 생성하여 거래를 확정합니다.` : pending.action === 'fund' ? `노드 ${pending.node}에 10 BTC를 추가합니다.` : pending.action === 'zero' ? `노드 ${pending.node}의 잔액을 0 BTC로 만듭니다.` : pending.action === 'reset' ? 'A·B·C의 블록, 지갑, 잔액, 피어 기록과 전체 거래내역을 삭제합니다.' : pending.action === 'bootstrap' ? '실습용 지갑을 준비합니다.' : pending.action === 'recover' ? '노드를 다시 연결하고 같은 체인으로 동기화합니다.' : state?.scenarios.find(item => item.id === pending.scenario)?.detail;
   return <View style={s.root}><StatusBar barStyle="dark-content" /><ScrollView ref={pageScroll} style={s.pageScroll} contentContainerStyle={[s.page, !wide && s.mobilePage]} keyboardShouldPersistTaps="handled">
     {!connected ? <View style={[s.card, { maxWidth: 480, width: '100%', alignSelf: 'center', marginVertical: 24 }]}>
       <Text style={s.label}>접속 키</Text><Field value={key} onChangeText={setKey} editable={!loggingIn} secureTextEntry placeholder="접속 키 입력" />
@@ -301,6 +325,16 @@ export default function App() {
       </>}
       {tab === 'admin' && <>
         <View style={[s.card, s.stackCard]}><View style={s.row}>{['A','B','C'].map(n => <Button key={n} title={`노드 ${n}`} secondary={fundTarget !== n} onPress={() => setFundTarget(current => current === n ? '' : n)} />)}</View><View style={s.row}><Button title="10 BTC 추가" disabled={busy || !fundTarget} onPress={() => ask('fund', { node: fundTarget })} /><Button title="잔액 몰수" danger disabled={busy || !fundTarget} onPress={() => ask('zero', { node: fundTarget })} /></View></View>
+        {admin && <View style={[s.card, s.stackCard]}>
+          <Text style={s.subheading}>HTTP/HTTPS 비교</Text>
+          <Text style={s.body}>HTTP 직접 연결과 프록시 연결, HTTPS 직접 연결과 신뢰하지 않는 프록시 인증서를 차례로 비교합니다.</Text>
+          {!state.transport?.enabled && <Text style={s.caption}>start-transport-lab.ps1과 start-transport-proxy.ps1을 실행한 뒤 진행하세요.</Text>}
+          <Text style={s.caption}>지갑 주소만 사용하며 송금 의도 ID와 자금은 필요하지 않습니다.</Text>
+          <Text style={s.caption}>Node.js 테스트 클라이언트가 인증서를 검증합니다. 이 비교에서는 실제 송금을 실행하지 않습니다.</Text>
+          <Button title="비교 실행" disabled={busy || !ready || !state.transport?.enabled} onPress={() => ask('transport-compare')} />
+          {!!transportRecord?.traceId && <Text selectable style={s.mono}>실행 ID: {transportRecord.traceId}</Text>}
+          <TransportEvidence record={transportRecord} />
+        </View>}
         {admin && !psbtEnabled && <View style={[s.card, s.stackCard]}>
           <Text style={s.subheading}>서명 후 변조 검증</Text>
           <Text style={s.body}>노드 A가 노드 B로 보내는 거래에 서명한 뒤 수신 주소만 노드 C로 바꿉니다. 기존 서명으로 거래가 허용되는지 비교합니다.</Text>
@@ -326,13 +360,14 @@ export default function App() {
       {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" key={r.id} onPress={() => setDetail(r)} style={s.historyRow}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View>{!!r.traceId && <Text selectable style={s.mono}>실행 ID: {r.traceId}</Text>}<Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')} · {historySummary(r)}</Text><Text style={s.body}>{r.error || (r.kind === 'send' ? (r.status === 'passed' ? '송금 완료' : '송금 실패') : (r.status === 'passed' ? '처리 완료' : '처리 실패'))}</Text></Pressable>)}</View>}
         </View>
       </View>
-      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View>{!!detail?.traceId && <><Text style={s.label}>실행 ID</Text><Text selectable style={s.mono}>{detail.traceId}</Text></>}<TransferEvidence record={detail} />{detail?.kind?.startsWith('postsign-') && <><Text style={s.subheading}>서명 후 변조 검증</Text><Text style={s.caption}>검사만 수행하며 실제 송금과 블록 생성은 하지 않습니다.</Text><PostsignEvidence draft={postsignRecordEvidence(detail)} />{!!detail.error && <Text style={{ color: palette.orange }}>{detail.error}</Text>}</>}<Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></ScrollView></View></View></Modal>
+      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card}><View style={[s.spread, { justifyContent: 'flex-end' }]}><Button title="닫기" secondary onPress={() => setDetail(null)} /></View>{!!detail?.traceId && <><Text style={s.label}>실행 ID</Text><Text selectable style={s.mono}>{detail.traceId}</Text></>}<TransferEvidence record={detail} /><TransportEvidence record={detail} />{detail?.kind?.startsWith('postsign-') && <><Text style={s.subheading}>서명 후 변조 검증</Text><Text style={s.caption}>검사만 수행하며 실제 송금과 블록 생성은 하지 않습니다.</Text><PostsignEvidence draft={postsignRecordEvidence(detail)} />{!!detail.error && <Text style={{ color: palette.orange }}>{detail.error}</Text>}</>}{detail?.kind !== 'transport-compare' && <><Text style={s.label}>원본 실행 기록</Text><Text selectable style={s.mono}>{JSON.stringify(detail, null, 2)}</Text></>}</ScrollView></View></View></Modal>
     </>}
     <Modal visible={!!pending} transparent animationType="fade" onRequestClose={() => { if (!sending) setPending(null); }}><View style={s.overlay}><View style={s.dialog}><ScrollView contentContainerStyle={s.card} keyboardShouldPersistTaps="handled"><Text style={s.heading}>{pendingTitle}</Text><Text style={s.body}>{pendingText}</Text>{!!error && <Text accessibilityRole="alert" style={{ color: palette.orange }}>{error}</Text>}<View style={s.row}><Button title={sending ? '요청 중…' : pending?.action === 'reset' ? '삭제하고 초기화' : '확인'} danger={pending?.action === 'reset'} onPress={execute} disabled={sending} /><Button title="취소" secondary onPress={() => setPending(null)} disabled={sending} /></View></ScrollView></View></View></Modal>
     {!!error && !pending && <View accessibilityRole="alert" style={s.banner}><Text style={{ color: palette.orange }}>{error}</Text></View>}
   </ScrollView></View>;
 }
 const s = StyleSheet.create({
+  transportCase: { padding: 16, borderWidth: 1, borderColor: palette.border, borderRadius: 4, gap: 8, marginVertical: 6 },
   root: { flex: 1, backgroundColor: palette.bg }, pageScroll: { flex: 1, width: '100%', ...(Platform.OS === 'web' ? { scrollbarGutter: 'stable' } : {}) }, page: { paddingHorizontal: 32, paddingVertical: 24, maxWidth: 1180, width: '100%', alignSelf: 'center', alignItems: 'stretch', gap: 24 }, mobilePage: { width: '100%', maxWidth: '100%', alignSelf: 'stretch', paddingHorizontal: 16, paddingVertical: 18 }, mobileCard: { width: '100%', alignSelf: 'stretch', flexBasis: 'auto', flexGrow: 0 }, stackCard: { width: '100%', alignSelf: 'stretch', flexGrow: 0, flexShrink: 1, flexBasis: 'auto' },
   screen: { width: '100%', minWidth: 0, gap: 20 }, screenHeading: { minHeight: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }, screenStatus: { flexShrink: 1, minWidth: 0, textAlign: 'right' }, screenBody: { width: '100%', minWidth: 0, gap: 20 }, emptyHistory: { padding: 22 },
   overlay: { flex: 1, backgroundColor: '#18212d66', alignItems: 'center', justifyContent: 'center', padding: 18 }, dialog: { width: '100%', maxWidth: 640, maxHeight: '85%' },

@@ -313,7 +313,7 @@ try {
   await fundNode('A', 10);
   report.environment.core = (await rpc('A', 'getnetworkinfo')).subversion;
   addresses = Object.fromEntries(await Promise.all(nodes.map(async n => [n, await receivingAddress(n)])));
-  apiChild = spawn(process.execPath, [path.join(root, 'server', 'index.mjs')], { env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: String(apiPort), LAB_SEND_MODE: 'protected', LAB_ORIGINS: proxyBase }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  apiChild = spawn(process.execPath, [path.join(root, 'server', 'index.mjs')], { env: { ...process.env, LAB_TLS: '', LAB_HOST: '127.0.0.1', LAB_PORT: String(apiPort), LAB_SEND_MODE: 'protected', LAB_ORIGINS: proxyBase }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(apiChild); let apiOutput = '';
   apiChild.stdout.on('data', data => { apiOutput += data; }); apiChild.stderr.on('data', data => { apiOutput += data; });
   await waitFor(async () => { if (apiChild.exitCode !== null) throw new Error(`API exited: ${apiOutput}`); try { return (await fetch(`${base}/api/state`)).status === 401; } catch { return false; } }, 'Audit API startup failed', 30000);
@@ -406,7 +406,7 @@ def response(flow):
   let tlsError;
   try { await fetch(`https://127.0.0.1:${apiPort}/api/state`, { signal: AbortSignal.timeout(4000) }); } catch (error) { tlsError = error.cause?.code || error.message; }
   assert(tlsError);
-  record('https-endpoint-absent', 3, 'not-implemented', { actualTlsConnectionError: tlsError, certificateDefenseTested: false });
+  record('http-listener-does-not-silently-enable-tls', 3, 'pass', { tlsExplicitlyDisabled: true, actualTlsConnectionError: tlsError, certificateComparisonTestedHere: false, dedicatedHttpsAuditRequired: true });
   report.completed = true;
 } catch (error) {
   report.completed = false; report.executionError = error.stack; console.error(error.stack); process.exitCode = 1;

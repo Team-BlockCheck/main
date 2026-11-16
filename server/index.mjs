@@ -1,4 +1,5 @@
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -10,7 +11,9 @@ import { loadIntent, consumeIntent, psbtOutputs as decodeOutputs } from './inten
 import { readSendMode, inspectBeforeSigning } from './send-policy.mjs';
 import { preparePostsign, mutatePostsign, verifyPostsign, publicPostsign } from './postsign.mjs';
 import { transactionEvidence, sameOutputs, balanceChanges, observeMempools } from './transfer-evidence.mjs';
-import { createTraceAllocator, traceIdPattern, withTrace } from './experiment-trace.mjs';
+import { createTraceAllocator, traceIdPattern, withTrace, currentTraceId } from './experiment-trace.mjs';
+import { compareTransport } from './transport-lab.mjs';
+const tlsEnabled = process.env.LAB_TLS === '1';
 
 const sendMode = readSendMode(process.env.LAB_SEND_MODE);
 const host = process.env.LAB_HOST || '127.0.0.1';
@@ -39,6 +42,9 @@ const traceLifetime = 15 * 60 * 1000;
 const limit = 16384;
 // The login selection belongs to one authenticated browser session, never the server.
 const sessions = new Map();
+// HTTP comparisons must never carry a reusable administrator credential.
+// Each token exists only for one comparison and only authorizes the echo route.
+const transportProbes = new Map();
 const postsignActions = ['postsign-prepare', 'postsign-mutate', 'postsign-verify'];
 const postsignLifetime = 15 * 60 * 1000;
 const postsignSummary = draft => draft ? { ...publicPostsign(draft), expired: Date.now() - new Date(draft.createdAt).getTime() >= postsignLifetime } : null;
@@ -121,11 +127,11 @@ function send(res, status, data) {
   res.end(JSON.stringify(data));
 }
 const origins = new Set((process.env.LAB_ORIGINS || '').split(',').filter(Boolean));
-const server = http.createServer(async (req, res) => {
+const handler = async (req, res) => {
   try {
     const origin = req.headers.origin;
     // Same-origin web works without CORS. Explicit allowlist supports Metro / native web preview.
-    const ownOrigin = origin && origin === `http://${req.headers.host}`;
+    const ownOrigin = origin && origin === `${req.socket.encrypted ? 'https' : 'http'}://${req.headers.host}`;
     if (origin && !ownOrigin) {
       assert(origins.has(origin), '허용되지 않은 Origin', 403);
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -149,6 +155,25 @@ const server = http.createServer(async (req, res) => {
       const types = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.ico': 'image/x-icon', '.ttf': 'font/ttf' };
       res.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
       res.end(content); return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/transport-probe') {
+      assert(tlsEnabled, '3번 HTTPS 비교 서버를 먼저 실행하세요.');
+      const token = (req.headers.authorization || '').replace(/^Bearer /, '');
+      const probe = transportProbes.get(token);
+      assert(probe && Date.now() - probe.createdAt < 60000 && probe.requests < 4,
+        '유효한 통신 비교 요청이 아닙니다.', 401);
+      assert(['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress), '로컬 통신 비교 요청만 허용합니다.', 403);
+      const requestTrace = req.headers['x-experiment-id'];
+      assert(requestTrace === undefined || requestTrace === probe.traceId, '통신 비교 실행 ID가 일치하지 않습니다.');
+      probe.requests++;
+      const input = await body(req);
+      assert(input && input.action === 'send' && input.node === 'A' && input.confirm === 'REGTEST' &&
+        typeof input.to === 'string' && input.to.startsWith('bcrt1') && input.to.length <= 100 && input.amount === 1,
+        '실습용 통신 비교 요청이 올바르지 않습니다.');
+      res.setHeader('X-Experiment-ID', probe.traceId);
+      // Echo only. This route cannot create, sign or submit a Bitcoin transaction.
+      send(res, 200, { probeOnly: true, received: { node: input.node, to: input.to, amount: input.amount },
+        encrypted: !!req.socket.encrypted, tlsProtocol: req.socket.getProtocol?.() || null }); return;
     }
     const role = roleFor(req);
     assert(role, '접속 키가 필요합니다.', 401);
@@ -176,6 +201,7 @@ const server = http.createServer(async (req, res) => {
       })));
       const visibleNodes = role === 'admin' ? status : status.filter(n => n.id === role).map(({ id, online, active, balance, error }) => ({ id, online, active, balance, error }));
       send(res, 200, { role, nodes: visibleNodes, recipientAddresses, scenarios, sendMode: requestSendMode, psbtLab,
+        transport: { enabled: tlsEnabled && !!secureServer?.listening },
         busy: busy && (role === 'admin' || busy.role === role) ? busy : busy ? { status: 'running', kind: '다른 사용자의 작업', events: [] } : null,
         history: role === 'admin' ? history : history.filter(r => r.role === role),
         postsign: role === 'admin' && session && !psbtLab ? postsignSummary(session.postsign) : null }); return;
@@ -188,7 +214,7 @@ const server = http.createServer(async (req, res) => {
     }
     const input = await body(req);
     assert(input.confirm === 'REGTEST', '실행 확인이 필요합니다.');
-    const adminActions = ['bootstrap', 'experiment', 'recover', 'fund', 'zero', 'reset', ...postsignActions];
+    const adminActions = ['bootstrap', 'experiment', 'recover', 'fund', 'zero', 'reset', 'transport-compare', ...postsignActions];
     if (adminActions.includes(input.action)) assert(role === 'admin', '관리자 권한이 필요합니다.', 403);
     assert([...adminActions, 'send'].includes(input.action), '허용되지 않은 동작');
     if (input.action === 'experiment') assert(scenarios.some(s => s.id === input.scenario), '알 수 없는 시나리오');
@@ -227,6 +253,21 @@ const server = http.createServer(async (req, res) => {
         log('postsign-result', result);
         assert(input.action !== 'postsign-verify' || draft.outcome === 'signature-rejected', '서명 검증 실패로 인한 거부를 확인하지 못했습니다. 원본 검사 결과와 거부 사유를 확인하고 원본 거래를 다시 준비하세요.', 409);
         return result;
+      }
+      if (input.action === 'transport-compare') {
+        assert(tlsEnabled && secureServer?.listening, 'start-transport-lab.ps1로 서버를 실행하세요.');
+        const proxyPort = Number(process.env.LAB3_PROXY_PORT || 18080);
+        assert(Number.isInteger(proxyPort) && proxyPort > 0 && proxyPort <= 65535, '프록시 포트 오류');
+        const token = randomBytes(32).toString('hex');
+        transportProbes.set(token, { traceId: currentTraceId(), createdAt: Date.now(), requests: 0 });
+        try {
+          const result = await compareTransport({ httpPort: server.address().port, httpsPort: secureServer.address().port,
+            proxyPort, ca: await readFile(path.join(local, 'tls', 'server-cert.pem')), token, traceId: currentTraceId(),
+            recipient: await receivingAddress('B'), attacker: await receivingAddress('C') });
+          log('transport-result', result);
+          if (result.outcome !== 'verified') throw Object.assign(new Error('일부 비교가 미완료입니다. 결과 상세의 오류와 서버, 프록시 실행 상태를 확인하세요.'), { evidence: result });
+          return result;
+        } finally { transportProbes.delete(token); }
       }
       if (input.action === 'bootstrap') return bootstrap(log);
       if (input.action === 'experiment') return runScenario(input.scenario, log);
@@ -339,7 +380,16 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     send(res, e.status || 500, { error: e.status ? e.message : '요청 처리 실패. PC의 노드 상태와 서버 로그를 확인하세요.' });
   }
-});
+};
+const server = http.createServer(handler);
+let secureServer;
+if (tlsEnabled) {
+  secureServer = https.createServer({
+    key:await readFile(path.join(local,'tls','server-key.pem')),
+    cert:await readFile(path.join(local,'tls','server-cert.pem')), minVersion:'TLSv1.2'
+  }, handler);
+  secureServer.listen(Number(process.env.LAB_TLS_PORT || 8443), '127.0.0.1', () => console.log(`Lab 3 HTTPS listener: https://localhost:${secureServer.address().port}`));
+}
 const port = Number(process.env.LAB_PORT || 8000);
 server.listen(port, host, () => {
   console.log(`Regtest Lab: http://${host}:${server.address().port}`);
