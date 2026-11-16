@@ -271,11 +271,6 @@ node --test --test-name-pattern "protected rejects PSBT output mutation" .\serve
 
 이 테스트는 모의 PSBT 출력을 사용한다.
 
-### 보완할 부분
-
-- 실제 Bitcoin Core에서 생성한 PSBT의 출력만 변경하는 실습 기능
-- 거스름돈 주소의 지갑 소유 여부와 수수료 상한 검증
-
 <a id="lab-6"></a>
 ## ⑥ 서명 전과 서명 후 변조 결과 비교
 
