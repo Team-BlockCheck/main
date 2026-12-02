@@ -93,7 +93,7 @@ async function finish(response) {
   await waitFor(async () => {
     const state = (await request('state')).data;
     result = state.history.find(item => item.id === response.data.id);
-    return !!result;
+    return !!result && state.busy?.id !== result.id;
   }, 'API job did not finish', 45000);
   assert.equal(result.traceId, response.data.traceId);
   assert(result.events.every(event => event.traceId === result.traceId), 'Every saved event must retain its execution ID');
@@ -163,6 +163,19 @@ async function completedTransfer(id, { token, route = 'direct', requestedAddress
   const receipt = job.evidence, sent = await rpc('A', 'gettransaction', [receipt.txid], true);
   const received = await rpc(actualRecipient, 'gettransaction', [receipt.txid], true);
   const decoded = await rpc('A', 'decoderawtransaction', [sent.hex]);
+  const psbtSummary = job.events.find(event => event.step === 'psbt-decoded');
+  assert.deepEqual(psbtSummary?.data, { node: 'A', available: true }, 'Polling history should advertise the PSBT without repeating its full JSON');
+  const psbtResponse = await request(`psbt/${job.traceId}`);
+  assert.equal(psbtResponse.status, 200, JSON.stringify(psbtResponse.data));
+  assert.equal(psbtResponse.responseTraceId, job.traceId);
+  const psbtSnapshot = psbtResponse.data;
+  assert.equal(psbtSnapshot.traceId, job.traceId); assert.equal(psbtSnapshot.node, 'A');
+  assert(Array.isArray(psbtSnapshot.decoded?.tx?.vout) && Array.isArray(psbtSnapshot.decoded.inputs) && Array.isArray(psbtSnapshot.decoded.outputs), 'Expected the complete Core PSBT result, including input/output metadata');
+  assert.deepEqual(psbtSnapshot.decoded.tx.vout, decoded.vout, 'Saved unsigned PSBT outputs must match independently decoded signed transaction outputs');
+  const persistedHistory = JSON.parse(await readFile(path.join(dataRoot, 'api', 'history.json'), 'utf8'));
+  const savedPsbt = persistedHistory.find(record => record.traceId === job.traceId)?.events.find(event => event.step === 'psbt-decoded');
+  assert.equal(savedPsbt?.traceId, job.traceId);
+  assert.deepEqual(savedPsbt.data, { node: 'A', decoded: psbtSnapshot.decoded }, 'The complete RPC result must survive history persistence');
   const block = await rpc('A', 'getblock', [receipt.block, 1]);
   const after = await chainState();
   assert(decoded.vout.some(o => o.scriptPubKey.address === addresses[actualRecipient] && Math.round(o.value * 1e8) === Math.round(amount * 1e8)));
@@ -215,9 +228,9 @@ async function completedTransfer(id, { token, route = 'direct', requestedAddress
   const saw = Object.fromEntries(nodes.map(node => [node, samples.some(s => s.nodes[node].includes(receipt.txid))]));
   assert.equal(saw.A, true, 'Independent RPC sampler did not observe sender mempool');
   assert.equal(saw[actualRecipient], true, 'Independent RPC sampler did not observe recipient mempool');
-  const evidence = { id, route, amount, requestedAddress, actualRecipient, job: safeJson(job), rpc: { txid: decoded.txid, outputs: decoded.vout, signaturesPresent: decoded.vin.every(v => v.txinwitness?.length === 2), block: receipt.block, blockContainsTransaction: true, senderConfirmations: sent.confirmations, receiverConfirmations: received.confirmations, fee: -sent.fee }, before, after, preMineMempoolObserved: saw, mempoolSampleCount: samples.length };
+  const evidence = { id, route, amount, requestedAddress, actualRecipient, job: safeJson(job), psbtSnapshot: safeJson(psbtSnapshot), rpc: { txid: decoded.txid, outputs: decoded.vout, signaturesPresent: decoded.vin.every(v => v.txinwitness?.length === 2), block: receipt.block, blockContainsTransaction: true, senderConfirmations: sent.confirmations, receiverConfirmations: received.confirmations, fee: -sent.fee }, before, after, preMineMempoolObserved: saw, mempoolSampleCount: samples.length };
   transfers.push(evidence);
-  record(id, [1, 2, 4, 6, 7], 'pass', { route, traceId: job.traceId, actualRecipient, txid: receipt.txid, block: receipt.block, confirmations: sent.confirmations, balancesMatch: true, savedActualOutputsMatch: true, blockMembershipVerified: receipt.blockVerified, savedMempoolObservation: observation, preMineMempoolObserved: saw });
+  record(id, [1, 2, 4, 6, 7], 'pass', { route, traceId: job.traceId, actualRecipient, txid: receipt.txid, block: receipt.block, confirmations: sent.confirmations, balancesMatch: true, savedActualOutputsMatch: true, completeDecodedPsbtPersistedAndRetrieved: true, blockMembershipVerified: receipt.blockVerified, savedMempoolObservation: observation, preMineMempoolObserved: saw });
   return evidence;
 }
 async function refusedTransfer(id, token, intentId, to, amount, route = 'direct') {
@@ -225,6 +238,8 @@ async function refusedTransfer(id, token, intentId, to, amount, route = 'direct'
   const job = await finish(await request('actions', { action: 'send', node: 'A', to, amount, intentId, confirm: 'REGTEST' }, { token, route }));
   assert.equal(job.status, 'failed');
   assert(job.events.some(e => e.step === 'intent-check' && e.data.matched === false));
+  assert.equal(job.events.some(event => event.step === 'psbt-decoded'), false, 'Intent refusal must not invent a PSBT snapshot');
+  assert.equal((await request(`psbt/${job.traceId}`)).status, 404);
   assert(!job.events.some(e => ['signed', 'transfer', 'blocks'].includes(e.step)));
   assert.deepEqual(await chainState(), before);
   assertBlockedEvidence(job, before);

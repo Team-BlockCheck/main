@@ -6,6 +6,19 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 
+const decodedMetadata = {
+  unknown: {'fc0100':'00ff'},
+  inputs: [{witness_utxo:{amount:2,scriptPubKey:{address:'bcrt1qA',hex:'0014aaaa'}},unknown:{'fc0200':'abcd'}}],
+  future_metadata: {nested:['complete-rpc-result',false,null,{value:123}]}
+};
+function expectedDecoded(version, recipient='bcrt1qB') {
+  const decoded = version === 2
+    ? {psbt_version:2,output_count:2,outputs:[{amount:1,script:{address:recipient,hex:'0014abcd'}},{amount:0.5,script:{address:'bcrt1qchange',hex:'0014defa'},bip32_derivs:[]}]}
+    : version === 99 ? {psbt_version:2,output_count:1,outputs:[{amount:1,script:'0014abcd'}]}
+    : {tx:{vout:[{value:1,scriptPubKey:{address:recipient}}]}};
+  return {...decoded,...decodedMetadata};
+}
+
 async function fixture(mode, version=0, postsignCase='normal', evidenceCase={}) {
   const root = await mkdtemp(path.join(tmpdir(),'blockcheck-http-'));
   for (const name of ['index.mjs','intent.mjs','send-policy.mjs','transfer-evidence.mjs','experiment-trace.mjs','transport-lab.mjs']) {
@@ -46,8 +59,14 @@ export async function rpc(n,method,params) {
  await record(method);
  if(method==='validateaddress')return {isvalid:true,iswitness:true};
  if(method==='walletcreatefundedpsbt'){sender=n;recipient=Object.keys(params[1][0])[0];amount=params[1][0][recipient];return {psbt:'unsigned',changepos:${version === 2 ? 1 : -1},fee:0.00001};}
- if(method==='decodepsbt')return ${version == 2 ? "{psbt_version:2,output_count:2,outputs:[{amount:1,script:{address:recipient,hex:'0014abcd'}},{amount:0.5,script:{address:'bcrt1qchange',hex:'0014defa'},bip32_derivs:[]}]}" : version == 99 ? "{psbt_version:2,output_count:1,outputs:[{amount:1,script:'0014abcd'}]}" : "{tx:{vout:[{value:1,scriptPubKey:{address:recipient}}]}}"};
- if(method==='walletprocesspsbt')return {complete:!evidenceCase.signingIncomplete,psbt:'signed'};
+ if(method==='decodepsbt'){
+  const payee=evidenceCase.psbtAddress || recipient;
+  return {...${version == 2 ? "{psbt_version:2,output_count:2,outputs:[{amount:1,script:{address:payee,hex:'0014abcd'}},{amount:0.5,script:{address:'bcrt1qchange',hex:'0014defa'},bip32_derivs:[]}]}" : version == 99 ? "{psbt_version:2,output_count:1,outputs:[{amount:1,script:'0014abcd'}]}" : "{tx:{vout:[{value:1,scriptPubKey:{address:payee}}]}}"},...${JSON.stringify(decodedMetadata)}};
+ }
+ if(method==='walletprocesspsbt'){
+  if(evidenceCase.signingDelayMs)await new Promise(resolve=>setTimeout(resolve,evidenceCase.signingDelayMs));
+  return {complete:!evidenceCase.signingIncomplete,psbt:'signed'};
+ }
  if(method==='finalizepsbt')return {complete:true,hex:'0011'};
  if(method==='decoderawtransaction')return {txid:'test-txid',vin:[],vout:[{n:0,value:actualAmount(),scriptPubKey:{address:actualAddress()}}${version === 2 ? ",{n:1,value:0.5,scriptPubKey:{address:'bcrt1qchange'}}" : ''}]};
  if(method==='sendrawtransaction'){mined=false;if(evidenceCase.submissionError)throw new Error('RPC response lost');return 'test-txid';}
@@ -77,20 +96,22 @@ export async function verifyPostsign(draft){
  return {...draft,stage:'verified',results,outcome:mode==='inconclusive'?'inconclusive':'signature-rejected'};
 }
 `);
-  const child = spawn(process.execPath,[path.join(root,'index.mjs')],{
-    env:{...process.env,LAB_TEST_DATA:'',LAB_TLS:'',LAB_SEND_MODE:mode,LAB_HOST:'127.0.0.1',LAB_PORT:'0',LAB_ORIGINS:'http://127.0.0.1:18080'},stdio:['ignore','pipe','pipe']
-  });
-  let output=''; let errors='';
-  child.stdout.on('data',d=>output+=d);
-  child.stderr.on('data',d=>errors+=d);
-  let port;
-  for(let i=0;i<200;i++){
-    const found=output.match(/Regtest Lab: http:\/\/127\.0\.0\.1:(\d+)/);
-    if(found){port=Number(found[1]);break;}
-    if(child.exitCode!==null)throw new Error(errors);
-    await new Promise(r=>setTimeout(r,10));
-  }
-  if(!port)throw new Error('Fixture did not start: '+errors);
+  let child, port;
+  const start=async()=>{
+    let output='',errors='';port=undefined;
+    child=spawn(process.execPath,[path.join(root,'index.mjs')],{
+      env:{...process.env,LAB_TEST_DATA:'',LAB_TLS:'',LAB_SEND_MODE:mode,LAB_HOST:'127.0.0.1',LAB_PORT:'0',LAB_ORIGINS:'http://127.0.0.1:18080'},stdio:['ignore','pipe','pipe']
+    });
+    child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>errors+=d);
+    for(let i=0;i<200;i++){
+      const found=output.match(/Regtest Lab: http:\/\/127\.0\.0\.1:(\d+)/);
+      if(found){port=Number(found[1]);break;}
+      if(child.exitCode!==null)throw new Error(errors);
+      await new Promise(r=>setTimeout(r,10));
+    }
+    if(!port)throw new Error('Fixture did not start: '+errors);
+  };
+  await start();
   const keys=JSON.parse(await readFile(path.join(root,'.local/access.json'),'utf8'));
   const request=async(payload,role='admin',origin,sessionToken,endpoint=payload?'actions':'state',extraHeaders={})=>{
     const headers={Authorization:'Bearer '+keys[role]};
@@ -138,8 +159,10 @@ export async function verifyPostsign(draft){
       await new Promise(r=>setTimeout(r,10));
     }throw new Error('Job timeout');
   };
-  const close=async()=>{child.kill();await new Promise(r=>child.exitCode!==null?r():child.once('exit',r));await rm(root,{recursive:true,force:true});};
-  return {root,request,session,preflight,trace,intent,finish,close};
+  const stop=async()=>{child.kill();await new Promise(r=>child.exitCode!==null?r():child.once('exit',r));};
+  const restart=async()=>{await stop();await start();};
+  const close=async()=>{await stop();await rm(root,{recursive:true,force:true});};
+  return {root,request,session,preflight,trace,intent,finish,restart,close};
 }
 
 test('authenticated reservations create increasing trace IDs and expose them to the browser',async()=>{
@@ -569,5 +592,102 @@ test('transport comparison is admin-only and requires the dedicated TLS server',
   assert.equal(record.status,'failed');assert.match(record.error,/start-transport-lab/);
   assert.equal((await f.request({node:'A',to:'bcrt1qB',amount:1,action:'send'},'admin',undefined,undefined,'transport-probe')).status,400);
   await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+for(const version of [0,2])test(`complete decoded PSBT v${version} is persisted, owner-scoped and survives restart`,async()=>{
+ const f=await fixture('protected',version);try{
+  const token=await f.session(false,'A');
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1},'A',undefined,token));
+  assert.equal(record.status,'passed');
+  const summary=record.events.find(event=>event.step==='psbt-decoded');
+  assert.deepEqual(summary.data,{node:'A',available:true});
+  const endpoint='psbt/'+record.traceId;
+  const check=async(role)=>{
+    const response=await f.request(null,role,undefined,undefined,endpoint);
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get('X-Experiment-ID'),record.traceId);
+    const snapshot=await response.json();
+    assert.deepEqual(snapshot,{traceId:record.traceId,node:'A',decoded:expectedDecoded(version)});
+  };
+  await check('A');await check('admin');
+  for(const role of ['B','C'])assert.equal((await f.request(null,role,undefined,undefined,endpoint)).status,403);
+  assert.equal((await f.request(null,'A',undefined,undefined,endpoint,{Authorization:''})).status,401);
+  assert.equal((await f.request(null,'admin',undefined,undefined,'psbt/EXP-999999')).status,404);
+  const state=await(await f.request()).json();
+  assert.equal(JSON.stringify(state).includes('complete-rpc-result'),false,'polling state must not include full decoded metadata');
+  const saved=JSON.parse(await readFile(path.join(f.root,'.local/history.json'),'utf8'));
+  const stored=saved.find(item=>item.traceId===record.traceId).events.find(event=>event.step==='psbt-decoded');
+  assert.equal(stored.traceId,record.traceId);
+  assert.deepEqual(stored.data,{node:'A',decoded:expectedDecoded(version)});
+  const steps=record.events.map(event=>event.step);
+  assert(steps.indexOf('psbt-decoded')<steps.indexOf('signed'),'snapshot must precede signing');
+  await f.restart();
+  await check('A');await check('admin');
+ }finally{await f.close();}
+});
+
+test('separate execution IDs retain B and C decoded outputs without replacing an earlier snapshot',async()=>{
+ const f=await fixture('protected');try{
+  const token=await f.session(false,'A');
+  const records=[];
+  for(const to of ['bcrt1qB','bcrt1qC']){
+    records.push(await f.finish(await f.request({action:'send',node:'A',to,amount:1},'A',undefined,token)));
+  }
+  assert.notEqual(records[0].traceId,records[1].traceId);
+  for(const [index,to] of ['bcrt1qB','bcrt1qC'].entries()){
+    const response=await f.request(null,'A',undefined,undefined,'psbt/'+records[index].traceId);
+    assert.equal(response.status,200);
+    assert.deepEqual((await response.json()).decoded,expectedDecoded(0,to));
+  }
+ }finally{await f.close();}
+});
+
+test('intent rejection before PSBT creation has no decoded snapshot to retrieve',async()=>{
+ const f=await fixture('protected');try{
+  const intentId=await f.intent();
+  const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qC',amount:1,intentId}));
+  assert.equal(record.status,'failed');assert.equal(record.evidence.failureStage,'intent');
+  assert.equal(record.events.some(event=>event.step==='psbt-decoded'),false);
+  assert.equal((await f.request(null,'admin',undefined,undefined,'psbt/'+record.traceId)).status,404);
+  await assert.rejects(readFile(path.join(f.root,'calls.json')),{code:'ENOENT'});
+ }finally{await f.close();}
+});
+
+for(const [label,version,evidenceCase] of [['mismatched recipient',0,{psbtAddress:'bcrt1qC'}],['unreadable output schema',99,{}]]){
+ test(`decoded snapshot survives a PSBT rejection for ${label} without signing`,async()=>{
+  const f=await fixture('protected',version,'normal',evidenceCase);try{
+    const intentId=await f.intent();
+    const record=await f.finish(await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1,intentId}));
+    assert.equal(record.status,'failed');assert.equal(record.evidence.failureStage,'psbt');
+    const response=await f.request(null,'admin',undefined,undefined,'psbt/'+record.traceId);
+    assert.equal(response.status,200);
+    assert.deepEqual((await response.json()).decoded,expectedDecoded(version,evidenceCase.psbtAddress || 'bcrt1qB'));
+    const steps=record.events.map(event=>event.step);
+    assert(steps.indexOf('psbt-decoded')>=0 && steps.indexOf('psbt-decoded')<steps.indexOf('psbt-check'));
+    const calls=JSON.parse(await readFile(path.join(f.root,'calls.json'),'utf8'));
+    assert.equal(calls.includes('walletprocesspsbt'),false);assert.equal(calls.includes('sendrawtransaction'),false);
+  }finally{await f.close();}
+ });
+}
+
+test('running jobs expose only decoded PSBT availability while preserving on-demand access',async()=>{
+ const f=await fixture('protected',0,'normal',{signingDelayMs:1000});try{
+  const token=await f.session(false,'A');
+  const response=await f.request({action:'send',node:'A',to:'bcrt1qB',amount:1},'A',undefined,token);
+  assert.equal(response.status,202);
+  const queued=await response.clone().json();
+  let running;
+  for(let i=0;i<200;i++){
+    const state=await(await f.request()).json();
+    if(state.busy?.id===queued.id && state.busy.events.some(event=>event.step==='psbt-decoded')){running=state.busy;break;}
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert(running,'snapshot should be observable while signing is running');
+  assert.deepEqual(running.events.find(event=>event.step==='psbt-decoded').data,{node:'A',available:true});
+  assert.equal(JSON.stringify(running).includes('complete-rpc-result'),false);
+  const snapshot=await f.request(null,'A',undefined,undefined,'psbt/'+queued.traceId);
+  assert.equal(snapshot.status,200);assert.deepEqual((await snapshot.json()).decoded,expectedDecoded(0));
+  assert.equal((await f.finish(response)).status,'passed');
  }finally{await f.close();}
 });

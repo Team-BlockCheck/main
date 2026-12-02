@@ -142,6 +142,56 @@ function TransportEvidence({ record }) {
     <Text style={s.caption}>비교 요청은 실제 송금을 실행하지 않습니다. 프록시 인증서를 신뢰하면 HTTPS 요청도 가로챌 수 있습니다.</Text>
   </View>;
 }
+function PsbtSnapshot({ record, readSnapshot }) {
+  const [snapshot, setSnapshot] = useState(null);
+  const [expanded, setExpanded] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const requestVersion = useRef(0);
+  useEffect(() => () => { requestVersion.current++; }, []);
+  if (!record || record.kind !== 'send') return null;
+  const source = record.events?.find(event => event.step === 'psbt-decoded')?.data;
+  const available = source?.available === true;
+  if (!available || !record.traceId) return <Text style={s.caption}>{record.evidence?.blockedBeforeSigning && record.evidence?.failureStage === 'intent' ? 'PSBT 생성 전에 중단된 요청입니다.' : '이 기록에는 PSBT 원문이 없습니다.'}</Text>;
+  async function load() {
+    if (snapshot) return snapshot;
+    const version = ++requestVersion.current;
+    setLoading(true); setError('');
+    try {
+      const result = await readSnapshot(record.traceId, record.id);
+      if (version !== requestVersion.current) return null;
+      if (result.traceId !== record.traceId || result.node !== source.node || !result.decoded || typeof result.decoded !== 'object' || Array.isArray(result.decoded)) throw new Error('PSBT 원문 응답을 확인할 수 없습니다.');
+      setSnapshot(result);
+      return result;
+    } catch (e) {
+      if (version === requestVersion.current) setError(e.message);
+      return null;
+    } finally { if (version === requestVersion.current) setLoading(false); }
+  }
+  async function toggle() {
+    if (expanded) { setExpanded(false); return; }
+    const pending = load(), version = requestVersion.current;
+    if (await pending && version === requestVersion.current) setExpanded(true);
+  }
+  async function save() {
+    const pending = load(), version = requestVersion.current;
+    const result = await pending;
+    if (!result || version !== requestVersion.current || Platform.OS !== 'web') return;
+    let objectUrl, link;
+    try {
+      objectUrl = URL.createObjectURL(new Blob([JSON.stringify(result.decoded, null, 2) + '\n'], { type: 'application/json;charset=utf-8' }));
+      link = document.createElement('a');
+      link.href = objectUrl; link.download = `${record.traceId}-decodepsbt.json`;
+      document.body.appendChild(link); link.click();
+    } catch { setError('JSON을 저장하지 못했습니다. 펼친 원문을 복사하세요.'); }
+    finally { link?.remove(); if (objectUrl) setTimeout(() => URL.revokeObjectURL(objectUrl), 1000); }
+  }
+  return <View style={s.rawSection}>
+    <View style={s.row}><Button title={loading ? '불러오는 중…' : expanded ? 'PSBT 원문 접기' : 'PSBT 원문 보기'} secondary compact disabled={loading} onPress={toggle} />{Platform.OS === 'web' && <Button title="JSON 저장" secondary compact disabled={loading} onPress={save} />}</View>
+    {!!error && <Text accessibilityRole="alert" style={s.errorText}>{error}</Text>}
+    {expanded && snapshot && <View style={s.fieldGroup}><Text style={s.caption}>decodepsbt 응답</Text><Text selectable style={[s.mono, s.codeBlock]}>{JSON.stringify(snapshot.decoded, null, 2)}</Text></View>}
+  </View>;
+}
 export default function App() {
   const wide = useWindowDimensions().width > 900;
   const endpoint = Platform.OS === 'web' ? '' : 'http://192.168.0.10:8000';
@@ -166,6 +216,7 @@ export default function App() {
   const [postsignError, setPostsignError] = useState('');
   const [postsignJob, setPostsignJob] = useState(null);
   const pageScroll = useRef(null);
+  const detailIdentity = useRef(null);
   const sessionToken = useRef('');
   const refreshing = useRef(null);
   const auth = useRef(0);
@@ -266,6 +317,15 @@ export default function App() {
       if (auth.current === epoch) { setPostsignError(e.message); await refresh(); }
     } finally { if (auth.current === epoch) setPostsignSending(''); }
   }
+  async function readPsbtSnapshot(traceId, recordId) {
+    const epoch = auth.current;
+    if (detailIdentity.current !== recordId) throw new Error('다른 기록이 선택되어 조회를 중단했습니다.');
+    const result = await api(`psbt/${encodeURIComponent(traceId)}`);
+    if (auth.current !== epoch || detailIdentity.current !== recordId) throw new Error('접속 정보나 선택한 기록이 바뀌어 조회를 중단했습니다.');
+    return result;
+  }
+  const openDetail = record => { detailIdentity.current = record.id; setRawVisible(false); setDetail(record); };
+  const closeDetail = () => { detailIdentity.current = null; setDetail(null); };
   const admin = state?.role === 'admin';
   const psbtEnabled = state?.psbtLab ?? psbtLab;
   const busy = !!state?.busy || sending || !!postsignSending || !!postsignJob;
@@ -279,7 +339,7 @@ export default function App() {
   const pendingText = !pending ? '' : pending.action === 'transport-compare' ? 'HTTP와 HTTPS에서 주소 변경과 인증서 검증 결과를 비교합니다. 실제 송금은 실행하지 않습니다.' : pending.action === 'send' ? `노드 ${pending.node}에서 ${pending.to}로 ${pending.amount} BTC를 보냅니다. 수수료가 별도로 부과되며 블록은 자동 생성됩니다.` : pending.action === 'fund' ? `노드 ${pending.node}에 10 BTC를 추가합니다.` : pending.action === 'zero' ? `노드 ${pending.node}의 잔액을 0 BTC로 만듭니다.` : pending.action === 'reset' ? 'A, B, C의 블록, 지갑, 잔액, 피어 기록과 전체 거래내역을 삭제합니다.' : pending.action === 'bootstrap' ? '실습용 지갑을 준비합니다.' : pending.action === 'recover' ? '노드를 다시 연결하고 블록을 동기화합니다.' : state?.scenarios.find(item => item.id === pending.scenario)?.detail;
   const cardStyle = [s.card, s.stackCard, !wide && s.mobileCard];
   const logout = () => {
-    auth.current++; sessionToken.current = ''; setSending(false); setPostsignSending(''); setPostsignJob(null); setPostsignAmount('1'); setPostsignError(''); setConnected(false); setKey(''); setPsbtLab(false); setIntentId(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); setRawVisible(false);
+    auth.current++; detailIdentity.current = null; sessionToken.current = ''; setSending(false); setPostsignSending(''); setPostsignJob(null); setPostsignAmount('1'); setPostsignError(''); setConnected(false); setKey(''); setPsbtLab(false); setIntentId(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); setRawVisible(false);
   };
   return <View style={s.root}><StatusBar barStyle="dark-content" /><ScrollView ref={pageScroll} style={s.pageScroll} contentContainerStyle={[s.page, !wide && s.mobilePage]} keyboardShouldPersistTaps="handled">
     {!connected ? <View style={[s.card, s.loginCard, !wide && s.mobileCard]}>
@@ -356,14 +416,15 @@ export default function App() {
         </View>}
       </>}
       {tab === 'experiments' && <>{!ready && <Text style={s.notice}>지갑과 테스트 코인을 먼저 준비하세요.</Text>}<View style={s.table}>{state.scenarios.map((scenario,i) => <View key={scenario.id} style={[s.experimentRow, !wide && s.column]}><Text style={s.listNumber}>{i+1}.</Text><View style={[s.experimentContent, !wide && s.fullWidth]}><View style={s.row}><Text style={s.subheading}>{scenario.title}</Text><Tag warning={scenario.level.includes('상')}>난이도 {scenario.level}</Tag></View><Text style={s.body}>{scenario.detail}</Text></View><Button title="실험하기" secondary disabled={busy || !ready} onPress={() => ask('experiment', { scenario: scenario.id })} /></View>)}</View><Text style={s.caption}>포크 실험 후에는 우세 체인으로 다시 연결합니다. 51% 실험은 공격 원리만 재현합니다.</Text></>}
-      {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다.</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" accessibilityLabel={`${names[r.kind] || r.kind} 상세 보기`} key={r.id} onPress={() => { setRawVisible(false); setDetail(r); }} style={[s.historyRow, !wide && s.mobileHistoryRow]}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View><Text style={s.body}>{historySummary(r)}</Text><View style={s.spread}><Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')}</Text>{!!r.traceId && <Text selectable style={s.mono}>{r.traceId}</Text>}</View>{!!r.error && <Text style={s.errorText}>{r.error}</Text>}</Pressable>)}</View>}
+      {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다.</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" accessibilityLabel={`${names[r.kind] || r.kind} 상세 보기`} key={r.id} onPress={() => openDetail(r)} style={[s.historyRow, !wide && s.mobileHistoryRow]}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View><Text style={s.body}>{historySummary(r)}</Text><View style={s.spread}><Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')}</Text>{!!r.traceId && <Text selectable style={s.mono}>{r.traceId}</Text>}</View>{!!r.error && <Text style={s.errorText}>{r.error}</Text>}</Pressable>)}</View>}
         </View>
       </View>
-      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}>
-        <View style={s.dialogHeader}><Text style={s.cardTitle}>{detail?.kind === 'send' ? '송금 기록' : '실행 기록'}</Text><Button title="닫기" secondary compact onPress={() => setDetail(null)} /></View>
+      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={closeDetail}><View style={s.overlay}><View style={s.dialog}>
+        <View style={s.dialogHeader}><Text style={s.cardTitle}>{detail?.kind === 'send' ? '송금 기록' : '실행 기록'}</Text><Button title="닫기" secondary compact onPress={closeDetail} /></View>
         <ScrollView style={s.dialogScroll} contentContainerStyle={[s.dialogBody, !wide && s.mobileDialogBody]}>
           {!!detail?.traceId && <InfoRow label="실행 ID" value={detail.traceId} mono />}
           <TransferEvidence record={detail} /><TransportEvidence record={detail} />
+          <PsbtSnapshot key={detail?.id || 'no-record'} record={detail} readSnapshot={readPsbtSnapshot} />
           {detail?.kind?.startsWith('postsign-') && <><CardHeading title="서명 후 변조 검증" description="거래를 전송하지 않고 서명만 검사합니다." /><PostsignEvidence draft={postsignRecordEvidence(detail)} />{!!detail.error && <Text style={s.errorText}>{detail.error}</Text>}</>}
           <View style={s.rawSection}><Pressable accessibilityRole="button" accessibilityState={{ expanded: rawVisible }} onPress={() => setRawVisible(value => !value)} style={s.textAction}><Text style={s.linkText}>{rawVisible ? '원본 기록 접기' : '원본 기록 보기'}</Text></Pressable>{rawVisible && <Text selectable style={[s.mono, s.codeBlock]}>{JSON.stringify(detail, null, 2)}</Text>}</View>
         </ScrollView>

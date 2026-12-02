@@ -120,6 +120,13 @@ async function launch(kind, role, task, { clearHistory = false, jobSendMode = se
   });
   return { id: record.id, traceId };
 }
+function visibleRecord(record) {
+  // Keep the full RPC result on disk, and fetch it only when a user opens it.
+  // The dashboard polls state every three seconds.
+  return { ...record, events: record.events?.map(event => event.step === 'psbt-decoded'
+    ? { ...event, data: { node: event.data?.node, available: event.data?.decoded !== undefined } }
+    : event) };
+}
 function send(res, status, data) {
   const traceId = res.getHeader('X-Experiment-ID');
   if (traceId && data && typeof data === 'object' && !Array.isArray(data)) data = { ...data, traceId };
@@ -194,6 +201,17 @@ const handler = async (req, res) => {
       res.setHeader('X-Experiment-ID', traceId);
       send(res, 200, { traceId }); return;
     }
+    if (req.method === 'GET' && url.pathname.startsWith('/api/psbt/')) {
+      const traceId = url.pathname.slice('/api/psbt/'.length);
+      assert(traceIdPattern.test(traceId), '저장된 PSBT 원문이 없습니다.', 404);
+      const record = busy?.traceId === traceId ? busy : history.find(entry => entry.traceId === traceId);
+      assert(record, '저장된 PSBT 원문이 없습니다.', 404);
+      assert(role === 'admin' || record.role === role, '다른 계정의 PSBT 원문을 조회할 수 없습니다.', 403);
+      const snapshot = record.events?.find(event => event.step === 'psbt-decoded');
+      assert(snapshot?.data?.decoded !== undefined, '이 기록에는 PSBT 원문이 없습니다. PSBT 생성 전에 중단됐거나 원문 저장 기능을 추가하기 전 기록입니다.', 404);
+      res.setHeader('X-Experiment-ID', traceId);
+      send(res, 200, { traceId, node: snapshot.data.node, decoded: snapshot.data.decoded }); return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/state') {
       const status = await snapshot();
       const recipientAddresses = Object.fromEntries(await Promise.all(nodes.map(async n => {
@@ -202,8 +220,8 @@ const handler = async (req, res) => {
       const visibleNodes = role === 'admin' ? status : status.filter(n => n.id === role).map(({ id, online, active, balance, error }) => ({ id, online, active, balance, error }));
       send(res, 200, { role, nodes: visibleNodes, recipientAddresses, scenarios, sendMode: requestSendMode, psbtLab,
         transport: { enabled: tlsEnabled && !!secureServer?.listening },
-        busy: busy && (role === 'admin' || busy.role === role) ? busy : busy ? { status: 'running', kind: '다른 사용자의 작업', events: [] } : null,
-        history: role === 'admin' ? history : history.filter(r => r.role === role),
+        busy: busy && (role === 'admin' || busy.role === role) ? visibleRecord(busy) : busy ? { status: 'running', kind: '다른 사용자의 작업', events: [] } : null,
+        history: (role === 'admin' ? history : history.filter(r => r.role === role)).map(visibleRecord),
         postsign: role === 'admin' && session && !psbtLab ? postsignSummary(session.postsign) : null }); return;
     }
     assert(req.method === 'POST' && url.pathname === '/api/actions', '찾을 수 없는 API', 404);
@@ -306,6 +324,7 @@ const handler = async (req, res) => {
         stage = 'psbt';
         const funded = await rpc(input.node, 'walletcreatefundedpsbt', [[], [{[dest]:input.amount}], 0, {fee_rate:1, replaceable:false}, true], true);
         const decoded = await rpc(input.node, 'decodepsbt', [funded.psbt]);
+        log('psbt-decoded', { node: input.node, decoded: structuredClone(decoded) });
         const verification = psbtLab ? inspectBeforeSigning(requestSendMode, 'psbt', intent, { decoded, changePosition: funded.changepos }, log) : null;
         evidence.psbtMatched = verification?.matched ?? null;
         const outputs = decodeOutputs(decoded);
