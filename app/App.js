@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, TextInput, Pressable, ScrollView, Modal, StyleSheet, useWindowDimensions, Platform, StatusBar } from 'react-native';
 
-const palette = { bg: '#f5f6f8', panel: '#ffffff', border: '#dce2e9', text: '#202a36', muted: '#687484', green: '#365d85', orange: '#9b562f' };
+const palette = { bg: '#f5f6f8', panel: '#ffffff', border: '#dce2e9', text: '#202a36', muted: '#687484', green: '#365d85', teal: '#0f766e', orange: '#9b562f' };
 const names = { bootstrap: '테스트 시작', recover: '연결 복구', fund: '10 BTC 추가', zero: '잔액 몰수', reset: '전체 데이터 초기화', send: '코인 보내기', partition: '네트워크 분리', fork: '블록체인 포크', reorg: '체인 재구성', 'double-spend': '이중 지불', signature: '잘못된 서명 검증', block: '변조 블록 검증', majority: '51% 공격 원리', network: '네트워크 제한 실습' };
 Object.assign(names, { 'transport-compare': 'HTTP/HTTPS 비교', 'postsign-prepare': '원본 거래 준비', 'postsign-mutate': '수신 주소 변경', 'postsign-verify': '검증 결과 비교' });
 const money = value => value == null ? "'초기 설정 필요'" : `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 8 })} BTC`;
@@ -16,8 +16,8 @@ function historySummary(record) {
   }
   return record.role === 'admin' ? '관리자' : `노드 ${record.role}`;
 }
-function Button({ title, onPress, disabled, secondary, danger, compact, style }) {
-  return <Pressable accessibilityRole="button" accessibilityState={{ disabled: !!disabled }} disabled={disabled} onPress={onPress} style={({ pressed }) => [s.button, secondary && s.secondary, danger && s.danger, compact && s.compactButton, style, (disabled || pressed) && s.buttonDimmed]}><Text style={[s.buttonText, secondary && { color: palette.text }]}>{title}</Text></Pressable>;
+function Button({ title, onPress, disabled, secondary, selected, danger, compact, style }) {
+  return <Pressable accessibilityRole="button" accessibilityState={{ disabled: !!disabled, ...(selected !== undefined ? { selected } : {}) }} disabled={disabled} onPress={onPress} style={({ pressed }) => [s.button, secondary && s.secondary, selected && s.selectedButton, danger && s.danger, compact && s.compactButton, style, (pressed || (disabled && !selected)) && s.buttonDimmed]}><Text style={[s.buttonText, secondary && { color: palette.text }, selected && s.selectedButtonText]}>{title}</Text></Pressable>;
 }
 function Tag({ children, warning, neutral }) { return <Text style={[s.tag, neutral && { color: palette.muted }, warning && { color: palette.orange }]}>{children}</Text>; }
 function Field({ style, ...props }) { return <TextInput placeholderTextColor="#8b939d" autoCapitalize="none" autoCorrect={false} style={[s.input, style]} {...props} />; }
@@ -118,7 +118,6 @@ function PostsignEvidence({ draft, wide = false }) {
         </View>;
       })}
     </View>
-    {!!draft.mutated && <InfoRow label="기존 서명 보존" value={draft.signaturesPreserved === true ? '확인' : draft.signaturesPreserved === false ? '보존되지 않음' : '미확인'} />}
     {draft.stage === 'verified' && <Text accessibilityRole="status" style={s.notice}>{draft.outcome === 'signature-rejected' ? '원본 허용 / 변조 거래 서명 검증 실패' : '서명 검증에 따른 거부를 확인하지 못했습니다. 거부 사유를 확인하세요.'}</Text>}
   </View>;
 }
@@ -329,6 +328,7 @@ export default function App() {
   const admin = state?.role === 'admin';
   const psbtEnabled = state?.psbtLab ?? psbtLab;
   const busy = !!state?.busy || sending || !!postsignSending || !!postsignJob;
+  const postsignStage = state?.postsign?.stage;
   const node = state?.nodes.find(n => n.id === selected);
   const ask = (action, extra = {}) => { setError(''); setPending({ action, ...extra }); };
   const ready = state?.nodes.every(n => n.balance != null);
@@ -390,29 +390,25 @@ export default function App() {
         </View>
         {admin && <View style={cardStyle}>
           <CardHeading title="HTTP/HTTPS 비교" description="프록시를 거친 요청의 주소 변경과 인증서 검사 결과를 비교합니다." />
-          <Text style={s.caption}>실제 송금 없이 통신과 인증서만 검사합니다.</Text>
-          {!state.transport?.enabled && <Text style={s.caption}>start-transport-lab.ps1과 start-transport-proxy.ps1을 먼저 실행하세요.</Text>}
           <Button title="비교 실행" disabled={busy || !ready || !state.transport?.enabled} onPress={() => ask('transport-compare')} />
           {!!transportRecord?.traceId && <InfoRow label="실행 ID" value={transportRecord.traceId} mono />}
           <TransportEvidence record={transportRecord} />
         </View>}
         {admin && !psbtEnabled && <View style={cardStyle}>
-          <CardHeading title="서명 후 변조 검증" description="A → B 거래의 수신 주소를 C로 바꿔 기존 서명을 검사합니다." />
-          <Text style={s.caption}>거래를 전송하거나 블록을 생성하지 않습니다.</Text>
-          <View style={[s.fieldGroup, s.amountField]}><Text style={s.label}>실험 금액 (BTC)</Text><Field accessibilityLabel="서명 후 변조 검증 금액" keyboardType="decimal-pad" value={postsignAmount} onChangeText={setPostsignAmount} editable={!busy} /></View>
+          <CardHeading title="서명 후 변조 검증" />
+          <View style={[s.fieldGroup, s.amountField]}><Text style={s.label}>송금 금액 (BTC)</Text><Field accessibilityLabel="서명 후 변조 검증 송금 금액" keyboardType="decimal-pad" value={postsignAmount} onChangeText={setPostsignAmount} editable={!busy} /></View>
           {!ready && <Text style={s.caption}>지갑을 준비하고 노드 A에 테스트 코인을 추가하세요.</Text>}
           <View style={[s.stepActions, !wide && s.column]}>
-            <Button title="원본 거래 준비" disabled={busy || !ready || !(Number(postsignAmount) >= 0.00001 && Number(postsignAmount) <= 10)} onPress={() => runPostsign('postsign-prepare')} style={wide ? s.equalAction : s.fullWidth} />
-            <Button title="수신 주소 변경" secondary disabled={busy || state.postsign?.expired || state.postsign?.stage !== 'prepared'} onPress={() => runPostsign('postsign-mutate')} style={wide ? s.equalAction : s.fullWidth} />
-            <Button title="검증 결과 비교" secondary disabled={busy || state.postsign?.expired || state.postsign?.stage !== 'mutated'} onPress={() => runPostsign('postsign-verify')} style={wide ? s.equalAction : s.fullWidth} />
+            <Button title="원본 거래 준비" secondary selected={postsignStage === 'prepared'} disabled={busy || !ready || !(Number(postsignAmount) >= 0.00001 && Number(postsignAmount) <= 10)} onPress={() => runPostsign('postsign-prepare')} style={wide ? s.equalAction : s.fullWidth} />
+            <Button title="수신 주소 변경" secondary selected={postsignStage === 'mutated'} disabled={busy || state.postsign?.expired || state.postsign?.stage !== 'prepared'} onPress={() => runPostsign('postsign-mutate')} style={wide ? s.equalAction : s.fullWidth} />
+            <Button title="검증 결과 비교" secondary selected={postsignStage === 'verified'} disabled={busy || state.postsign?.expired || state.postsign?.stage !== 'mutated'} onPress={() => runPostsign('postsign-verify')} style={wide ? s.equalAction : s.fullWidth} />
           </View>
           {!!(postsignSending || postsignJob) && <Text accessibilityRole="status" style={s.caption}>{names[postsignSending || postsignJob.action]} 진행 중</Text>}
           {!!postsignJob?.traceId && <InfoRow label="실행 ID" value={postsignJob.traceId} mono />}
           {!!postsignError && <Text accessibilityRole="alert" style={s.errorText}>{postsignError}</Text>}
-          {state.postsign ? <>
-            <InfoRow label="진행 단계" value={state.postsign.expired ? '만료됨. 원본 거래를 다시 준비하세요.' : ({ prepared: '원본 준비 완료', mutated: '수신 주소 변경 완료', verified: '검증 완료' }[state.postsign.stage] || '확인 중')} />
+          {!!state.postsign && <>
             <PostsignEvidence draft={state.postsign} wide={wide} />
-          </> : <Text style={s.caption}>원본 거래를 준비한 뒤 순서대로 실행하세요.</Text>}
+          </>}
         </View>}
       </>}
       {tab === 'experiments' && <>{!ready && <Text style={s.notice}>지갑과 테스트 코인을 먼저 준비하세요.</Text>}<View style={s.table}>{state.scenarios.map((scenario,i) => <View key={scenario.id} style={[s.experimentRow, !wide && s.column]}><Text style={s.listNumber}>{i+1}.</Text><View style={[s.experimentContent, !wide && s.fullWidth]}><View style={s.row}><Text style={s.subheading}>{scenario.title}</Text><Tag warning={scenario.level.includes('상')}>난이도 {scenario.level}</Tag></View><Text style={s.body}>{scenario.detail}</Text></View><Button title="실험하기" secondary disabled={busy || !ready} onPress={() => ask('experiment', { scenario: scenario.id })} /></View>)}</View><Text style={s.caption}>포크 실험 후에는 우세 체인으로 다시 연결합니다. 51% 실험은 공격 원리만 재현합니다.</Text></>}
@@ -470,6 +466,8 @@ const s = StyleSheet.create({
   compactButton: { minHeight: 40, paddingVertical: 8, paddingHorizontal: 12 },
   buttonDimmed: { opacity: .45 },
   secondary: { backgroundColor: '#fff', borderColor: '#cbd4df' },
+  selectedButton: { backgroundColor: palette.teal, borderColor: palette.teal },
+  selectedButtonText: { color: '#fff' },
   danger: { backgroundColor: '#a33f3f' },
   tag: { color: '#42694e', fontSize: 12, lineHeight: 22, flexShrink: 0 },
   nodeChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
