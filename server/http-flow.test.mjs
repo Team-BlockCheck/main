@@ -58,6 +58,7 @@ async function record(method){
 export async function rpc(n,method,params) {
  await record(method);
  if(method==='validateaddress')return {isvalid:true,iswitness:true};
+ if(method==='getaddressinfo')return {ismine:true,ischange:true,iswatchonly:false};
  if(method==='walletcreatefundedpsbt'){sender=n;recipient=Object.keys(params[1][0])[0];amount=params[1][0][recipient];return {psbt:'unsigned',changepos:${version === 2 ? 1 : -1},fee:0.00001};}
  if(method==='decodepsbt'){
   const payee=evidenceCase.psbtAddress || recipient;
