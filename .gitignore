@@ -27,3 +27,14 @@ node-runtime.zip
 node-checksums.txt
 .DS_Store
 Thumbs.db
+
+# Report submissions, presentation files and demonstration materials
+/구현/
+/4.mp4
+*.pdf
+*.ppt
+*.pptx
+*.doc
+*.docx
+*.hwp
+*.hwpx
