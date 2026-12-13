@@ -3,12 +3,13 @@ import { View, Text, TextInput, Pressable, ScrollView, Modal, StyleSheet, useWin
 
 const palette = { bg: '#f5f6f8', panel: '#ffffff', border: '#dce2e9', text: '#202a36', muted: '#687484', green: '#365d85', orange: '#9b562f' };
 const names = { bootstrap: '테스트 시작', recover: '연결 복구', fund: '10 BTC 추가', zero: '잔액 몰수', reset: '전체 데이터 초기화', send: '코인 보내기', partition: '네트워크 분리', fork: '블록체인 포크', reorg: '체인 재구성', 'double-spend': '이중 지불', signature: '잘못된 서명 검증', block: '변조 블록 검증', majority: '51% 공격 원리', network: '네트워크 제한 실습' };
-Object.assign(names, { 'transport-compare': 'HTTP/HTTPS 비교', 'postsign-prepare': '원본 거래 준비', 'postsign-mutate': '수신 주소 변경', 'postsign-verify': '검증 결과 비교' });
+Object.assign(names, { 'transport-compare': 'HTTP/HTTPS 비교', 'postsign-prepare': '원본 거래 준비', 'postsign-mutate': '수신 주소 변경', 'postsign-verify': '검증 결과 비교', 'psbt-mutation-test': 'PSBT 출력 변조 검증' });
 const money = value => value == null ? "'초기 설정 필요'" : `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 8 })} BTC`;
 const observedMoney = value => typeof value === 'number' && Number.isFinite(value) ? money(value) : '조회 불가';
 const postsignRecordEvidence = record => record?.evidence || record?.events?.find(event => event.step === 'postsign-result')?.data;
 function historySummary(record) {
   if (record.kind === 'transport-compare') return '요청 주소와 인증서 검사 결과';
+  if (record.kind === 'psbt-mutation-test') return 'B를 의도한 원본과 C로 생성한 실제 PSBT 출력 비교';
   if (record.kind?.startsWith('postsign-')) { const evidence = postsignRecordEvidence(record); return `서명 후 변조 검증${evidence?.amount != null ? ` / ${money(evidence.amount)}` : ''}`; }
   const transfer = record.evidence || record.events?.find(event => event.step === 'transfer')?.data;
   if (record.kind === 'send' && transfer?.from && transfer?.amount != null) {
@@ -98,6 +99,28 @@ function TransferEvidence({record}) {
     {!!record.error && <Text style={s.errorText}>{record.error}</Text>}
   </View>;
 }
+function PsbtMutationEvidence({ record }) {
+  if (!record || record.kind !== 'psbt-mutation-test') return null;
+  const plan = record.events?.find(event => event.step === 'psbt-mutation-plan')?.data || {};
+  const check = record.events?.find(event => event.step === 'psbt-check')?.data || {};
+  const result = record.evidence || record.events?.find(event => event.step === 'psbt-mutation-result')?.data || {};
+  return <View style={s.evidenceSection}>
+    <CardHeading title="PSBT 서명 전 출력 변조 검증" description="Bitcoin Core가 생성한 PSBT의 실제 출력 주소를 신뢰된 로컬 송금 의도와 비교합니다." />
+    <View style={s.infoGroup}>
+      <InfoRow label="원래 송금 의도" value="노드 A → 노드 B" />
+      <AddressValue label="신뢰된 원래 수신 주소" value={plan.intended?.address || result.intendedAddress} />
+      <AddressValue label="PSBT에 기록된 수신 주소" value={plan.psbt?.address || result.psbtAddress} />
+      <InfoRow label="검증 결과" value={check.matched === false && check.code === 'PSBT_OUTPUT_MISMATCH' ? '불일치 감지 / 서명 차단' : result.detected ? '불일치 감지 / 서명 차단' : '확인 필요'} />
+      <InfoRow label="거부 코드" value={check.code || (result.detected ? 'PSBT_OUTPUT_MISMATCH' : '—')} />
+      <InfoRow label="서명 시도" value={result.signingAttempted === false ? '실행 안 됨' : '확인 필요'} />
+      <InfoRow label="거래 전파" value={result.broadcastAttempted === false ? '실행 안 됨' : '확인 필요'} />
+      <InfoRow label="원본 의도 재사용" value={result.intentConsumed === false ? '가능 (서명하지 않은 검사)' : '확인 필요'} />
+    </View>
+    {result.detected && <Text accessibilityRole="status" style={s.notice}>실제 PSBT의 수신 출력이 원래 의도와 달라 서명 전에 차단했습니다. 이 실험은 서명·거래 전파·블록 생성을 수행하지 않습니다.</Text>}
+    {!!record.error && <Text style={s.errorText}>{record.error}</Text>}
+  </View>;
+}
+
 function PostsignEvidence({ draft, wide = false }) {
   if (!draft) return null;
   const outcome = result => !result ? '검사 전' : result.allowed === true ? '허용' : result.allowed === false ? '거부' : '확인 필요';
@@ -142,6 +165,56 @@ function TransportEvidence({ record }) {
     <Text style={s.caption}>비교 요청은 실제 송금을 실행하지 않습니다. 프록시 인증서를 신뢰하면 HTTPS 요청도 가로챌 수 있습니다.</Text>
   </View>;
 }
+function PsbtSnapshot({ record, readSnapshot }) {
+  const [snapshot, setSnapshot] = useState(null);
+  const [expanded, setExpanded] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const requestVersion = useRef(0);
+  useEffect(() => () => { requestVersion.current++; }, []);
+  if (!record || !['send', 'psbt-mutation-test'].includes(record.kind)) return null;
+  const source = record.events?.find(event => event.step === 'psbt-decoded')?.data;
+  const available = source?.available === true;
+  if (!available || !record.traceId) return <Text style={s.caption}>{record.evidence?.blockedBeforeSigning && record.evidence?.failureStage === 'intent' ? 'PSBT 생성 전에 중단된 요청입니다.' : '이 기록에는 PSBT 원문이 없습니다.'}</Text>;
+  async function load() {
+    if (snapshot) return snapshot;
+    const version = ++requestVersion.current;
+    setLoading(true); setError('');
+    try {
+      const result = await readSnapshot(record.traceId, record.id);
+      if (version !== requestVersion.current) return null;
+      if (result.traceId !== record.traceId || result.node !== source.node || !result.decoded || typeof result.decoded !== 'object' || Array.isArray(result.decoded)) throw new Error('PSBT 원문 응답을 확인할 수 없습니다.');
+      setSnapshot(result);
+      return result;
+    } catch (e) {
+      if (version === requestVersion.current) setError(e.message);
+      return null;
+    } finally { if (version === requestVersion.current) setLoading(false); }
+  }
+  async function toggle() {
+    if (expanded) { setExpanded(false); return; }
+    const pending = load(), version = requestVersion.current;
+    if (await pending && version === requestVersion.current) setExpanded(true);
+  }
+  async function save() {
+    const pending = load(), version = requestVersion.current;
+    const result = await pending;
+    if (!result || version !== requestVersion.current || Platform.OS !== 'web') return;
+    let objectUrl, link;
+    try {
+      objectUrl = URL.createObjectURL(new Blob([JSON.stringify(result.decoded, null, 2) + '\n'], { type: 'application/json;charset=utf-8' }));
+      link = document.createElement('a');
+      link.href = objectUrl; link.download = `${record.traceId}-decodepsbt.json`;
+      document.body.appendChild(link); link.click();
+    } catch { setError('JSON을 저장하지 못했습니다. 펼친 원문을 복사하세요.'); }
+    finally { link?.remove(); if (objectUrl) setTimeout(() => URL.revokeObjectURL(objectUrl), 1000); }
+  }
+  return <View style={s.rawSection}>
+    <View style={s.row}><Button title={loading ? '불러오는 중…' : expanded ? 'PSBT 원문 접기' : 'PSBT 원문 보기'} secondary compact disabled={loading} onPress={toggle} />{Platform.OS === 'web' && <Button title="JSON 저장" secondary compact disabled={loading} onPress={save} />}</View>
+    {!!error && <Text accessibilityRole="alert" style={s.errorText}>{error}</Text>}
+    {expanded && snapshot && <View style={s.fieldGroup}><Text style={s.caption}>decodepsbt 응답</Text><Text selectable style={[s.mono, s.codeBlock]}>{JSON.stringify(snapshot.decoded, null, 2)}</Text></View>}
+  </View>;
+}
 export default function App() {
   const wide = useWindowDimensions().width > 900;
   const endpoint = Platform.OS === 'web' ? '' : 'http://192.168.0.10:8000';
@@ -166,6 +239,7 @@ export default function App() {
   const [postsignError, setPostsignError] = useState('');
   const [postsignJob, setPostsignJob] = useState(null);
   const pageScroll = useRef(null);
+  const detailIdentity = useRef(null);
   const sessionToken = useRef('');
   const refreshing = useRef(null);
   const auth = useRef(0);
@@ -266,6 +340,15 @@ export default function App() {
       if (auth.current === epoch) { setPostsignError(e.message); await refresh(); }
     } finally { if (auth.current === epoch) setPostsignSending(''); }
   }
+  async function readPsbtSnapshot(traceId, recordId) {
+    const epoch = auth.current;
+    if (detailIdentity.current !== recordId) throw new Error('다른 기록이 선택되어 조회를 중단했습니다.');
+    const result = await api(`psbt/${encodeURIComponent(traceId)}`);
+    if (auth.current !== epoch || detailIdentity.current !== recordId) throw new Error('접속 정보나 선택한 기록이 바뀌어 조회를 중단했습니다.');
+    return result;
+  }
+  const openDetail = record => { detailIdentity.current = record.id; setRawVisible(false); setDetail(record); };
+  const closeDetail = () => { detailIdentity.current = null; setDetail(null); };
   const admin = state?.role === 'admin';
   const psbtEnabled = state?.psbtLab ?? psbtLab;
   const busy = !!state?.busy || sending || !!postsignSending || !!postsignJob;
@@ -276,19 +359,24 @@ export default function App() {
   const transportRecord = state?.history?.find(record => record.kind === 'transport-compare');
   const pageTitle = { overview: '대시보드', node: '코인 보내기', admin: '관리자', experiments: '보안 실험', history: '거래내역 확인' }[tab];
   const pendingTitle = pending && (pending.action === 'experiment' ? names[pending.scenario] : names[pending.action]);
-  const pendingText = !pending ? '' : pending.action === 'transport-compare' ? 'HTTP와 HTTPS에서 주소 변경과 인증서 검증 결과를 비교합니다. 실제 송금은 실행하지 않습니다.' : pending.action === 'send' ? `노드 ${pending.node}에서 ${pending.to}로 ${pending.amount} BTC를 보냅니다. 수수료가 별도로 부과되며 블록은 자동 생성됩니다.` : pending.action === 'fund' ? `노드 ${pending.node}에 10 BTC를 추가합니다.` : pending.action === 'zero' ? `노드 ${pending.node}의 잔액을 0 BTC로 만듭니다.` : pending.action === 'reset' ? 'A, B, C의 블록, 지갑, 잔액, 피어 기록과 전체 거래내역을 삭제합니다.' : pending.action === 'bootstrap' ? '실습용 지갑을 준비합니다.' : pending.action === 'recover' ? '노드를 다시 연결하고 블록을 동기화합니다.' : state?.scenarios.find(item => item.id === pending.scenario)?.detail;
+  const pendingText = !pending ? '' : pending.action === 'transport-compare' ? 'HTTP와 HTTPS에서 주소 변경과 인증서 검증 결과를 비교합니다. 실제 송금은 실행하지 않습니다.' : pending.action === 'psbt-mutation-test' ? '로컬에 보관된 A → B 송금 의도를 기준으로, Bitcoin Core가 C 주소를 담은 실제 PSBT를 생성합니다. PSBT 출력 검증이 이를 거부하는지 확인합니다. 서명, 거래 전파, 블록 생성은 하지 않습니다.' : pending.action === 'send' ? `노드 ${pending.node}에서 ${pending.to}로 ${pending.amount} BTC를 보냅니다. 수수료가 별도로 부과되며 블록은 자동 생성됩니다.` : pending.action === 'fund' ? `노드 ${pending.node}에 10 BTC를 추가합니다.` : pending.action === 'zero' ? `노드 ${pending.node}의 잔액을 0 BTC로 만듭니다.` : pending.action === 'reset' ? 'A, B, C의 블록, 지갑, 잔액, 피어 기록과 전체 거래내역을 삭제합니다.' : pending.action === 'bootstrap' ? '실습용 지갑을 준비합니다.' : pending.action === 'recover' ? '노드를 다시 연결하고 블록을 동기화합니다.' : state?.scenarios.find(item => item.id === pending.scenario)?.detail;
   const cardStyle = [s.card, s.stackCard, !wide && s.mobileCard];
   const logout = () => {
-    auth.current++; sessionToken.current = ''; setSending(false); setPostsignSending(''); setPostsignJob(null); setPostsignAmount('1'); setPostsignError(''); setConnected(false); setKey(''); setPsbtLab(false); setIntentId(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); setRawVisible(false);
+    auth.current++; detailIdentity.current = null; sessionToken.current = ''; setSending(false); setPostsignSending(''); setPostsignJob(null); setPostsignAmount('1'); setPostsignError(''); setConnected(false); setKey(''); setPsbtLab(false); setIntentId(''); setState(null); setTab('overview'); setFundTarget(''); setPending(null); setDetail(null); setRawVisible(false);
   };
-  return <View style={s.root}><StatusBar barStyle="dark-content" /><ScrollView ref={pageScroll} style={s.pageScroll} contentContainerStyle={[s.page, !wide && s.mobilePage]} keyboardShouldPersistTaps="handled">
-    {!connected ? <View style={[s.card, s.loginCard, !wide && s.mobileCard]}>
-      <View style={s.fieldGroup}><Text style={s.label}>접속 키</Text><Field accessibilityLabel="접속 키" value={key} onChangeText={setKey} editable={!loggingIn} secureTextEntry placeholder="접속 키 입력" /></View>
-      <Pressable accessibilityRole="checkbox" accessibilityLabel="PSBT 실습" accessibilityState={{ checked: psbtLab, disabled: loggingIn }} disabled={loggingIn} onPress={() => setPsbtLab(current => !current)} style={s.checkboxRow}>
-        <View style={[s.checkbox, psbtLab && s.checkboxChecked]}><Text style={s.checkboxMark}>{psbtLab ? '✓' : ''}</Text></View>
-        <Text style={s.checkboxLabel}>PSBT 실습</Text>
-      </Pressable>
-      <Button title={loggingIn ? '접속 중…' : '접속하기'} onPress={login} disabled={!key.trim() || loggingIn} />
+  return <View style={s.root}><StatusBar barStyle="dark-content" /><ScrollView ref={pageScroll} style={s.pageScroll} contentContainerStyle={connected ? [s.page, !wide && s.mobilePage] : { flexGrow: 1 }} keyboardShouldPersistTaps="handled">
+    {!connected ? <View style={s.loginOnly_loginWrap}>
+      <View style={s.loginOnly_loginCard}>
+        <Text style={s.loginOnly_brand}>BLOCKCHECK</Text>
+        <Text style={s.loginOnly_loginTitle}>Regtest 실습 환경</Text>
+        <Text style={s.loginOnly_body}>관리자 키 또는 노드 접속 키를 입력하세요.</Text>
+        <Field style={s.loginOnly_input} accessibilityLabel="접속 키" editable={!loggingIn} value={key} onChangeText={setKey} placeholder="접속 키" secureTextEntry />
+        <Pressable accessibilityRole="checkbox" accessibilityLabel="PSBT 실습" accessibilityState={{ checked: psbtLab, disabled: loggingIn }} disabled={loggingIn} style={s.loginOnly_checkboxRow} onPress={() => setPsbtLab(value => !value)}>
+          <View style={[s.loginOnly_checkbox, psbtLab && s.loginOnly_checkboxChecked]}>{psbtLab && <Text style={s.loginOnly_checkboxMark}>✓</Text>}</View>
+          <View style={s.loginOnly_flex}><Text style={s.loginOnly_label}>PSBT 실습</Text><Text style={s.loginOnly_caption}>신뢰된 송금 의도와 PSBT 출력을 서명 전에 검증합니다.</Text></View>
+        </Pressable>
+        <Pressable accessibilityRole="button" accessibilityState={{ disabled: loggingIn || !key.trim() }} disabled={loggingIn || !key.trim()} onPress={login} style={({ pressed }) => [s.loginOnly_button, (pressed || loggingIn || !key.trim()) && s.loginOnly_buttonDimmed]}><Text style={s.loginOnly_buttonText}>{loggingIn ? '접속 중…' : '로그인'}</Text></Pressable>
+      </View>
     </View> : <>
       <View style={s.nav}>
         <ScrollView horizontal style={s.navScroll} showsHorizontalScrollIndicator={false} contentContainerStyle={s.navContent}>{(admin ? [['overview', '대시보드'], ['node', '코인 보내기'], ['admin', '관리자'], ['history', '거래내역 확인']] : [['node', '송금하기'], ['history', '거래내역']]).map(([id, title]) => <Pressable accessibilityRole="tab" accessibilityState={{ selected: tab === id }} key={id} onPress={() => setTab(id)} style={[s.navItem, tab === id && s.navActive]}><Text style={[s.navText, { color: tab === id ? palette.green : palette.muted }]}>{title}</Text></Pressable>)}</ScrollView>
@@ -336,6 +424,18 @@ export default function App() {
           {!!transportRecord?.traceId && <InfoRow label="실행 ID" value={transportRecord.traceId} mono />}
           <TransportEvidence record={transportRecord} />
         </View>}
+        {admin && psbtEnabled && <View style={cardStyle}>
+          <CardHeading title="PSBT 출력 변조 검증" description="원래 의도는 B로 보관하고, Bitcoin Core가 C 주소를 담은 PSBT를 생성하도록 하여 서명 전에 출력 검증이 차단하는지 확인합니다." />
+          <Text style={s.caption}>먼저 별도 PowerShell에서 아래 명령으로 A → B / 1 BTC의 신뢰된 송금 의도를 생성하세요.</Text>
+          <Text selectable style={[s.mono, s.codeBlock]}>node server/prepare-intent.mjs A B 1</Text>
+          <View style={s.fieldGroup}>
+            <Text style={s.label}>송금 검증 ID</Text>
+            <Field accessibilityLabel="PSBT 변조 검증 송금 의도 ID" value={intentId} onChangeText={setIntentId} placeholder="32자리 검증 ID" editable={!busy} />
+          </View>
+          <Button title="변조된 PSBT 생성 후 검증" disabled={busy || !ready || !/^[a-f0-9]{32}$/.test(intentId.trim())} onPress={() => ask('psbt-mutation-test', { intentId: intentId.trim() })} />
+          <Text style={s.caption}>검증 성공 기준: 원래 의도는 B, 실제 PSBT 출력은 C, 결과 코드는 PSBT_OUTPUT_MISMATCH이며 서명·전파는 실행되지 않아야 합니다.</Text>
+          {state.history?.filter(record => record.kind === 'psbt-mutation-test').slice(0, 1).map(record => <View key={record.id} style={s.section}><InfoRow label="최근 실행 ID" value={record.traceId} mono /><PsbtMutationEvidence record={record} /></View>)}
+        </View>}
         {admin && !psbtEnabled && <View style={cardStyle}>
           <CardHeading title="서명 후 변조 검증" description="A → B 거래의 수신 주소를 C로 바꿔 기존 서명을 검사합니다." />
           <Text style={s.caption}>거래를 전송하거나 블록을 생성하지 않습니다.</Text>
@@ -356,14 +456,15 @@ export default function App() {
         </View>}
       </>}
       {tab === 'experiments' && <>{!ready && <Text style={s.notice}>지갑과 테스트 코인을 먼저 준비하세요.</Text>}<View style={s.table}>{state.scenarios.map((scenario,i) => <View key={scenario.id} style={[s.experimentRow, !wide && s.column]}><Text style={s.listNumber}>{i+1}.</Text><View style={[s.experimentContent, !wide && s.fullWidth]}><View style={s.row}><Text style={s.subheading}>{scenario.title}</Text><Tag warning={scenario.level.includes('상')}>난이도 {scenario.level}</Tag></View><Text style={s.body}>{scenario.detail}</Text></View><Button title="실험하기" secondary disabled={busy || !ready} onPress={() => ask('experiment', { scenario: scenario.id })} /></View>)}</View><Text style={s.caption}>포크 실험 후에는 우세 체인으로 다시 연결합니다. 51% 실험은 공격 원리만 재현합니다.</Text></>}
-      {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다.</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" accessibilityLabel={`${names[r.kind] || r.kind} 상세 보기`} key={r.id} onPress={() => { setRawVisible(false); setDetail(r); }} style={[s.historyRow, !wide && s.mobileHistoryRow]}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View><Text style={s.body}>{historySummary(r)}</Text><View style={s.spread}><Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')}</Text>{!!r.traceId && <Text selectable style={s.mono}>{r.traceId}</Text>}</View>{!!r.error && <Text style={s.errorText}>{r.error}</Text>}</Pressable>)}</View>}
+      {tab === 'history' && <View style={s.table}>{!state.history.length && <View style={s.emptyHistory}><Text style={s.body}>거래내역이 없습니다.</Text></View>}{state.history.map(r => <Pressable accessibilityRole="button" accessibilityLabel={`${names[r.kind] || r.kind} 상세 보기`} key={r.id} onPress={() => openDetail(r)} style={[s.historyRow, !wide && s.mobileHistoryRow]}><View style={s.spread}><Text style={s.subheading}>{names[r.kind] || r.kind}</Text><Tag warning={r.status !== 'passed'}>{r.status === 'passed' ? '완료' : '실패'}</Tag></View><Text style={s.body}>{historySummary(r)}</Text><View style={s.spread}><Text style={s.caption}>{new Date(r.startedAt).toLocaleString('ko-KR')}</Text>{!!r.traceId && <Text selectable style={s.mono}>{r.traceId}</Text>}</View>{!!r.error && <Text style={s.errorText}>{r.error}</Text>}</Pressable>)}</View>}
         </View>
       </View>
-      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={() => setDetail(null)}><View style={s.overlay}><View style={s.dialog}>
-        <View style={s.dialogHeader}><Text style={s.cardTitle}>{detail?.kind === 'send' ? '송금 기록' : '실행 기록'}</Text><Button title="닫기" secondary compact onPress={() => setDetail(null)} /></View>
+      <Modal visible={!!detail} transparent animationType="fade" onRequestClose={closeDetail}><View style={s.overlay}><View style={s.dialog}>
+        <View style={s.dialogHeader}><Text style={s.cardTitle}>{detail?.kind === 'send' ? '송금 기록' : '실행 기록'}</Text><Button title="닫기" secondary compact onPress={closeDetail} /></View>
         <ScrollView style={s.dialogScroll} contentContainerStyle={[s.dialogBody, !wide && s.mobileDialogBody]}>
           {!!detail?.traceId && <InfoRow label="실행 ID" value={detail.traceId} mono />}
-          <TransferEvidence record={detail} /><TransportEvidence record={detail} />
+          <TransferEvidence record={detail} /><TransportEvidence record={detail} /><PsbtMutationEvidence record={detail} />
+          <PsbtSnapshot key={detail?.id || 'no-record'} record={detail} readSnapshot={readPsbtSnapshot} />
           {detail?.kind?.startsWith('postsign-') && <><CardHeading title="서명 후 변조 검증" description="거래를 전송하지 않고 서명만 검사합니다." /><PostsignEvidence draft={postsignRecordEvidence(detail)} />{!!detail.error && <Text style={s.errorText}>{detail.error}</Text>}</>}
           <View style={s.rawSection}><Pressable accessibilityRole="button" accessibilityState={{ expanded: rawVisible }} onPress={() => setRawVisible(value => !value)} style={s.textAction}><Text style={s.linkText}>{rawVisible ? '원본 기록 접기' : '원본 기록 보기'}</Text></Pressable>{rawVisible && <Text selectable style={[s.mono, s.codeBlock]}>{JSON.stringify(detail, null, 2)}</Text>}</View>
         </ScrollView>
@@ -378,6 +479,22 @@ export default function App() {
   </ScrollView></View>;
 }
 const s = StyleSheet.create({
+  loginOnly_loginWrap: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
+  loginOnly_loginCard: { width: '100%', maxWidth: 440, backgroundColor: palette.panel, borderRadius: 16, padding: 24, borderWidth: 1, borderColor: palette.border, gap: 14 },
+  loginOnly_brand: { color: palette.green, fontSize: 14, fontWeight: '900', letterSpacing: 2 },
+  loginOnly_loginTitle: { color: palette.text, fontSize: 24, fontWeight: '800' },
+  loginOnly_body: { fontSize: 13, lineHeight: 20, color: palette.muted },
+  loginOnly_input: { borderWidth: 1, borderColor: palette.border, borderRadius: 9, paddingHorizontal: 12, paddingVertical: 11, color: palette.text, backgroundColor: '#fff', fontSize: 14 },
+  loginOnly_checkboxRow: { flexDirection: 'row', gap: 10, alignItems: 'center', paddingVertical: 6 },
+  loginOnly_checkbox: { width: 20, height: 20, borderRadius: 4, borderWidth: 1, borderColor: palette.border, alignItems: 'center', justifyContent: 'center' },
+  loginOnly_checkboxChecked: { backgroundColor: palette.green, borderColor: palette.green },
+  loginOnly_checkboxMark: { color: '#fff', fontWeight: '900', fontSize: 13 },
+  loginOnly_flex: { flex: 1 },
+  loginOnly_label: { fontSize: 12, color: palette.muted, fontWeight: '700' },
+  loginOnly_caption: { fontSize: 11, lineHeight: 17, color: palette.muted },
+  loginOnly_button: { backgroundColor: palette.green, paddingHorizontal: 14, paddingVertical: 11, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  loginOnly_buttonText: { color: '#fff', fontSize: 12, fontWeight: '800' },
+  loginOnly_buttonDimmed: { opacity: 0.45 },
   root: { flex: 1, backgroundColor: palette.bg },
   pageScroll: { flex: 1, width: '100%', ...(Platform.OS === 'web' ? { scrollbarGutter: 'stable' } : {}) },
   page: { paddingHorizontal: 32, paddingVertical: 24, maxWidth: 1120, width: '100%', alignSelf: 'center', alignItems: 'stretch', gap: 24 },
